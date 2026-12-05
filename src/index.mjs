@@ -33,7 +33,7 @@
  */
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join, basename, dirname, isAbsolute, sep, resolve as resolvePath } from 'node:path'
+import { join, basename, dirname, isAbsolute, sep } from 'node:path'
 
 const NAME = 'dsh-moongate'  // 包/仓库更名；数据目录仍为 auto-approve 以兼容上游
 const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
@@ -358,7 +358,7 @@ function recordApprovalEvent(sessionId, toolName, mode, reason, justification, v
   if (o.commandPattern) ev.commandPattern = String(o.commandPattern).slice(0, 160)
   if (o.projectRoot) ev.projectRoot = String(o.projectRoot).slice(0, 500)
   if (o.wouldPath) ev.wouldPath = String(o.wouldPath).slice(0, 80)
-  // path：判定路径标识（hard-category / unknown-category / deny-rule / deny / flash-failed / neutral-reject / neutral-confirm）
+  // path：判定路径标识（hard-category / unknown-category / deny-rule / deny / flash-failed / neutral-confirm）
   if (o.path) ev.path = o.path
   try {
     ensureDataDir()
@@ -628,15 +628,6 @@ function applyRuleOp(op, kind, value) {
   }
 
   return { ok: false, error: `未知操作: ${op}` }
-}
-
-const CATEGORY_LABELS = {
-  deletion: '删除/覆盖不可再生数据',
-  credential: '凭据/密钥/授权修改',
-  remote: '远程系统/生产环境/数据库',
-  system: '系统级路径/配置',
-  bulk: '批量不可回补操作',
-  neutral: '中立（无硬风险特征）'
 }
 
 const SYSTEM_PROMPT = [
@@ -2078,7 +2069,7 @@ export default {
         if (verdict === 'safe') {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'flash-safe')
           audit(`ALLOW   ${toolName} mode=${mode || 'none'} (flash-safe${timedOut ? '，重试后' : ''})`)
-          const ev = recordAutoAllow(sessionId, toolName, mode, reason, justification, 'flash-safe', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
+          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'flash-safe', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
           return 'allowed-once'
         }
 

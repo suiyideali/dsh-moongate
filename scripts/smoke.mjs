@@ -510,6 +510,52 @@ assert.equal(afterReject.denyRules.length, 1, 'rejection upgrades to a permanent
 assert.equal(afterReject.denyRules[0].tool, 'write', 'deny rule keeps the tool')
 assert.match(readFileSync(join(dataDir, 'audit.log'), 'utf8'), /DENYRULE write mode=workspace-write 被人工拒绝/, 'rejection audited as DENYRULE')
 
+// 旧规则兼容：0.8 及更早版本沉淀的带 category / signature 的 allowRules 仍自动放行，升级不删规则。
+// 1) 带 category 的历史沉淀规则走「历史沉淀规则」分支（4e）。
+const legacyNeutralPath = join(cwd, 'legacy-neutral.txt')
+writeFileSync(allowlistPath, JSON.stringify({
+  version: 3,
+  shadow: false,
+  allowRules: [{ tool: 'write', mode: 'workspace-write', category: 'neutral', contains: 'legacy-neutral', description: '旧版沉淀规则' }],
+  denyRules: []
+}), 'utf8')
+flashReply = 'RISKY:neutral'
+nextCalls = 0
+feedToolCallTool('legacy-category', 'call-legacy-category', 'write', { path: legacyNeutralPath, content: 'x' })
+const legacyCategoryOut = await approval({
+  agent: { session: { id: 'legacy-category', cwd } },
+  toolName: 'write', callId: 'call-legacy-category',
+  reason: 'escalate sandbox to workspace-write: write ' + legacyNeutralPath,
+}, nextAllowed)
+assert.equal(legacyCategoryOut, 'allowed-once')
+assert.equal(nextCalls, 0, 'legacy category rule auto-allows without human')
+const legacyCategoryEvent = readEvents().filter((ev) => ev.kind === 'auto' && ev.verdict === 'learned').pop()
+assert.ok(legacyCategoryEvent, 'legacy category rule records the learned path')
+
+// 2) 带 signature 的历史规则（自学习/毕业）走白名单层自动放行。
+const legacySigPath = join(cwd, 'legacy-signature.txt')
+const legacySignature = 'write|workspace-write|' + cwd + '/*.txt'
+writeFileSync(allowlistPath, JSON.stringify({
+  version: 3,
+  shadow: false,
+  allowRules: [{ tool: 'write', mode: 'workspace-write', signature: legacySignature, source: 'self-learned', description: '自学习：Flash 连续 SAFE 3 次（1 个会话）' }],
+  denyRules: []
+}), 'utf8')
+flashReply = 'RISKY:neutral'
+nextCalls = 0
+feedToolCallTool('legacy-signature', 'call-legacy-signature', 'write', { path: legacySigPath, content: 'x' })
+const legacySignatureOut = await approval({
+  agent: { session: { id: 'legacy-signature', cwd } },
+  toolName: 'write', callId: 'call-legacy-signature',
+  reason: 'escalate sandbox to workspace-write: write ' + legacySigPath,
+}, nextAllowed)
+assert.equal(legacySignatureOut, 'allowed-once')
+assert.equal(nextCalls, 0, 'legacy signature rule auto-allows without human')
+const legacySignatureEvent = readEvents().filter((ev) => ev.kind === 'auto' && ev.verdict === 'rule').pop()
+assert.ok(legacySignatureEvent, 'legacy signature rule records the rule path')
+assert.equal(legacySignatureEvent.tool, 'write', 'legacy signature rule keeps the tool')
+assert.equal(legacySignatureEvent.category, undefined, 'legacy signature rule has no category')
+
 // Flash SAFE 且非 Shadow：无规则命中时直接自动放行，不询问人工。
 writeFileSync(allowlistPath, JSON.stringify({ version: 3, shadow: false, allowRules: [] }), 'utf8')
 flashReply = 'SAFE'
@@ -592,8 +638,8 @@ const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),
 assert.equal(pkg.name, 'dsh-moongate', 'package name')
 assert.equal(pkg.license, 'MIT', 'license stays MIT')
 
-// ---- 回归：生产 10 周零触发但代码可达的三条路径（ESCALATE / PROMOTE / SELFLEARN-CAP）----
-// 目的：裁剪评估中确认它们“可达但零触发”，用测试锁定语义，避免以后被误删或静默失效。
+// ---- 回归：拒绝升级（ESCALATE）——生产零触发但代码可达 ----
+// 目的：锁定语义，避免以后被误删或静默失效。
 const auditPath = join(dataDir, 'audit.log')
 const readAuditLog = () => { try { return readFileSync(auditPath, 'utf8') } catch { return '' } }
 
