@@ -2,15 +2,15 @@
  * dsh-approval-gate — 自动审批（多级判定）持久插件 v3
  *
  * 挂在审批瀑布（approval/request）最前：当会话权限预设为 auto-approve 时，
- * 按「DENY → 白名单 → denyRules → flash（SAFE/硬类别/中立计数）→ 裁决学习」管道判定越界请求。
+ * 按「DENY → 白名单 → denyRules → flash（SAFE/硬类别/中立）→ 人工裁决」管道判定越界请求。
  *
  * 设计目标：最小人工介入。人工只出现在两类场景：
  *   1. 必须人工确认：DENY 危险词、硬风险类别（deletion/credential/remote/system/bulk）
- *   2. 中立操作（neutral）：前 N-1 次人工确认；阈值状态按「指纹命中 → flash 第三方同类验证 → 人工」分流：
- *      指纹命中（确认样本）→ 自动放行并沉淀规则（{tool,mode,category,contains}）
- *      指纹未命中但有样本 → flash 语义判断是否与确认样本同类（SAME 放行 / DIFFERENT 人工）
- *      无样本 / 判不同 / 验证失败 → 人工确认
- *      拒绝 → 升级为永久人工规则（denyRules）；取消 → 不计数
+ *   2. 中立操作（neutral）：Flash 判不出 SAFE 与硬风险时一律转人工；
+ *      拒绝过的操作升级为永久人工规则（denyRules），同类不再重复询问。
+ *
+ * v0.9.0：移除零产出的学习/观察栈（自学习、会话记忆、跨会话晋升、毕业、
+ *   中立计数、语义复用、两段式判定、止损观察）；判定语义与 0.8.0 关闭这些开关时一致。
  *
  * DSH 审批触发点：命令在沙箱内被拒后，模型带 sandbox_permissions 重试，
  * 触发 approval.request，reason 固定为：
@@ -27,8 +27,9 @@
  *
  * 数据文件（跨部署统一放到 DSH_HOME 下，node_modules 可能只读）：
  *   $DSH_HOME/auto-approve/allowlist.json  配置（denyKeywords/allowRules/denyRules/hardCategories/…）
- *   $DSH_HOME/auto-approve/learning.json   学习状态（跨会话持久化）
  *   $DSH_HOME/auto-approve/audit.log       审计（追加式）
+ *   $DSH_HOME/auto-approve/events.jsonl    审批事件（记录页）
+ *   $DSH_HOME/auto-approve/snapshots/      自动放行前的文件快照（可撤销）
  */
 import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -38,10 +39,8 @@ const NAME = 'dsh-moongate'  // 包/仓库更名；数据目录仍为 auto-appro
 const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh')
 const DATA_DIR = join(DSH_HOME, 'auto-approve')
 const ALLOWLIST_PATH = join(DATA_DIR, 'allowlist.json')
-const LEARNING_PATH = join(DATA_DIR, 'learning.json')
 const AUDIT_PATH = join(DATA_DIR, 'audit.log')
 const EVENTS_PATH = join(DATA_DIR, 'events.jsonl')
-const MEMORY_PATH = join(DATA_DIR, 'memory.json')
 const SNAPSHOTS_DIR = join(DATA_DIR, 'snapshots')
 // 插件运行在哪个 profile，就写到哪个 profile 的补丁层。Desktop 的 profile 是
 // `desktop`，但旧代码硬编码成 `web`，导致“一键配置权限预设”写错文件、下拉框
@@ -327,131 +326,11 @@ function extractFiles(text) {
   return found.slice(0, 8)
 }
 
-// ── 执行止损调试日志（只写 audit.log，不改变任何审批结果）──────────────────
-// 记录每个会话的签名重复次数与涉及文件数，仅用于排查，不做阻断。
-// v0.8.0 起不再写 events.jsonl（历史 guard-candidate 事件仍可读，见 aggregateProjectStats）。
-const guardSessionState = new Map()
-const GUARD_SCRATCH_PREFIXES = ['/tmp/', '/private/tmp/', '/var/tmp/', '/private/var/tmp/', '/var/folders/', '/private/var/folders/']
-
-function isGuardScratchPath(p, cwd) {
-  const s = String(p || '')
-  if (!s) return false
-  // 项目本身位于临时目录时（测试/沙箱），项目内文件仍应计入预算
-  if (cwd && isPathWithin(s, cwd)) return false
-  const prefixes = GUARD_SCRATCH_PREFIXES.slice()
-  const envTmp = process.env.TMPDIR ? String(process.env.TMPDIR).replace(/\/+$/, '') + '/' : ''
-  if (envTmp) prefixes.push(envTmp)
-  return prefixes.some((prefix) => s === prefix.replace(/\/+$/, '') || s.startsWith(prefix))
-}
-
-function guardAbsPath(raw, cwd) {
-  let p = String(raw || '').trim()
-  if (!p || p.length > 300) return ''
-  if (p.startsWith('~/')) p = join(homedir(), p.slice(2))
-  else if (!p.startsWith('/')) p = join(cwd || '', p)
-  p = p.replace(/\/+/g, '/')
-  if (p.length > 1) p = p.replace(/\/+$/, '')
-  return p
-}
-
-/** 收集本次请求涉及的路径；排除临时目录（article 中的 scratch 文件教训）。 */
-function collectGuardPaths(toolName, argsText, justification, cwd) {
-  const found = []
-  const seen = new Set()
-  const add = (raw) => {
-    const p = guardAbsPath(raw, cwd)
-    if (!p || seen.has(p) || isGuardScratchPath(p, cwd)) return
-    seen.add(p)
-    found.push(p)
-  }
-  for (const f of extractFiles(justification)) add(f)
-  const args = parseToolArgs(argsText)
-  if (args && typeof args === 'object') {
-    const keys = ['path', 'file_path', 'file', 'target', 'files', 'paths', 'source', 'destination']
-    for (const key of keys) {
-      const v = args[key]
-      if (typeof v === 'string') add(v)
-      else if (Array.isArray(v)) v.forEach((x) => { if (typeof x === 'string') add(x) })
-    }
-  }
-  return { count: found.length, paths: found.slice(0, 8) }
-}
-
-/** 归一化签名：掩码 hex/host/引号内容/路径/数字，避免同一操作因参数变化被拆散。 */
-function maskGuardText(text) {
-  let s = String(text || '')
-  s = s.replace(/```[\s\S]*?```/g, ' <block> ')
-  s = s.replace(/\b[0-9a-fA-F]{8,}\b/g, '<id>')
-  s = s.replace(/\b(?:\d{1,3}\.){3}\d{1,3}(?::\d+)?\b/g, '<host>')
-  s = s.replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, '<str>')
-  s = s.replace(/(?:~\/|\/|\.\/)[\w@.%+~/-]+/g, '<path>')
-  s = s.replace(/[\w@.-]+\.(?:md|js|json|ya?ml|env|txt|py|ts|css|html|log|mjs|cjs)\b/g, '<path>')
-  s = s.replace(/\b\d+(?:\.\d+)?\b/g, '<n>')
-  return s.replace(/\s+/g, ' ').trim().slice(0, 240)
-}
-
-function guardOperationSignature(toolName, mode, argsText, justification, cwd) {
-  let raw = ''
-  if (toolName === 'bash') {
-    const args = parseToolArgs(argsText)
-    raw = args && typeof args.command === 'string' ? args.command : (justification || '')
-    return String(toolName || 'unknown') + '|' + String(mode || '') + '|' + maskGuardText(raw)
-  }
-  // 文件类工具按“归一化路径”签名：同一文件反复改才算 repeat，内容变化不会拆散
-  const paths = collectGuardPaths(toolName, argsText, justification, cwd)
-  if (paths.count > 0) {
-    return String(toolName || 'unknown') + '|' + String(mode || '') + '|paths:' + paths.paths.slice().sort().join(',')
-  }
-  raw = argsText || justification || ''
-  return String(toolName || 'unknown') + '|' + String(mode || '') + '|' + maskGuardText(raw)
-}
-
-/**
- * 审计行里的签名摘要：home 折叠为 ~、去掉与行首重复的 tool|mode 前缀、过长截断。
- * repeat 是按签名计数的，审计行不带签名就看不出“是哪个操作在重复”。
- */
-function describeGuardSignature(toolName, mode, signature) {
-  const head = String(toolName || 'unknown') + '|' + String(mode || '')
-  let s = String(signature || '')
-  if (s.startsWith(head + '|')) s = s.slice(head.length + 1)
-  const home = homedir()
-  if (home) {
-    // 只在路径边界折叠：/Users/me-other 不能被折成 ~-other。
-    s = s.split(home + sep).join('~' + sep)
-    s = s.replace(new RegExp(home.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w.-])', 'g'), '~')
-  }
-  return s.length > 120 ? s.slice(0, 119) + '…' : s
-}
-
-function observeGuardCandidate(sessionId, toolName, mode, justification, argsText, sessionCwd) {
-  if (config.guard !== true) return
-  try {
-    const signature = guardOperationSignature(toolName, mode, argsText, justification, sessionCwd)
-    let st = guardSessionState.get(sessionId)
-    if (!st) {
-      st = { total: 0, sigs: new Map() }
-      guardSessionState.set(sessionId, st)
-      if (guardSessionState.size > 200) {
-        const oldest = guardSessionState.keys().next().value
-        if (oldest !== undefined) guardSessionState.delete(oldest)
-      }
-    }
-    if (st.sigs.size > 500 && !st.sigs.has(signature)) st.sigs.delete(st.sigs.keys().next().value)
-    const repeat = (st.sigs.get(signature) || 0) + 1
-    st.sigs.set(signature, repeat)
-    st.total += 1
-    const paths = collectGuardPaths(toolName, argsText, justification, sessionCwd)
-    // 只写审计日志：不再产生 events.jsonl 事件（该事件没有任何决策/规则消费者）。
-    audit(`GUARD   ${toolName} mode=${mode || 'none'} repeat=${repeat} total=${st.total} files=${paths.count} sig=${describeGuardSignature(toolName, mode, signature)}`)
-  } catch { /* 观察失败绝不阻断审批 */ }
-}
-
 /**
  * 记录一次审批事件（结构化，供 client 审查界面轮询展示）。
  * kind: 'auto'（自动放行）/ 'manual-pending'（转人工等待）/ 'manual-approved'（人工通过）/
- *       'manual-rejected'（人工拒绝）/ 'shadow-candidate'（Shadow 观察候选）/
- *       'guard-candidate'（v0.7.x 历史止损观察事件，v0.8.0 起不再写入，仅兼容读取）
- * learningCount/threshold：人工通过时的学习进度（n/3）
+ *       'manual-rejected'（人工拒绝）/ 'shadow-candidate'（Shadow 观察候选）
+ * guard-candidate / learningCount 等历史字段仅存在于旧事件文件，v0.9.0 起不再产生。
  */
 function recordApprovalEvent(sessionId, toolName, mode, reason, justification, verdict, opts) {
   eventSeq += 1
@@ -470,8 +349,6 @@ function recordApprovalEvent(sessionId, toolName, mode, reason, justification, v
   // 只读命令没有写文件，不生成改动前快照（即使 reason 里出现了路径）
   if (o.readOnly) ev.files = []
   if (o.kind) ev.kind = o.kind
-  if (o.learningCount !== undefined) ev.learningCount = o.learningCount
-  if (o.threshold !== undefined) ev.threshold = o.threshold
   if (o.consecutive !== undefined) ev.consecutive = o.consecutive
   if (o.total !== undefined) ev.total = o.total
   if (o.args) ev.args = String(o.args).slice(0, 600)
@@ -481,16 +358,6 @@ function recordApprovalEvent(sessionId, toolName, mode, reason, justification, v
   if (o.commandPattern) ev.commandPattern = String(o.commandPattern).slice(0, 160)
   if (o.projectRoot) ev.projectRoot = String(o.projectRoot).slice(0, 500)
   if (o.wouldPath) ev.wouldPath = String(o.wouldPath).slice(0, 80)
-  if (o.guard && typeof o.guard === 'object') {
-    const g = o.guard
-    ev.guard = {
-      signature: String(g.signature || '').slice(0, 300),
-      repeat: Number(g.repeat) || 0,
-      sessionTotal: Number(g.sessionTotal) || 0,
-      files: Number(g.files) || 0,
-      paths: Array.isArray(g.paths) ? g.paths.slice(0, 8).map((x) => String(x).slice(0, 300)) : []
-    }
-  }
   // path：判定路径标识（hard-category / unknown-category / deny-rule / deny / flash-failed / neutral-reject / neutral-confirm）
   if (o.path) ev.path = o.path
   try {
@@ -526,7 +393,7 @@ const DEFAULT_ALLOW_RULES = [
   { mode: 'workspace-write', description: '工作区写入（可回补，对应 acceptEdits/workspace-write）' }
 ]
 
-// 硬风险类别：flash 判 RISKY 且命中这些类别 → 直接转人工（不计数、不学习、永远人工）
+// 硬风险类别：flash 判 RISKY 且命中这些类别 → 直接转人工（永远人工）
 const DEFAULT_HARD_CATEGORIES = ['deletion', 'credential', 'remote', 'system', 'bulk']
 
 // ---- 规则管理 API 辅助 ----
@@ -557,36 +424,13 @@ function getRulesSnapshot() {
       allowRules: (config.allowRules || []).map((r) => decorateRule(r, 'allowRules')),
       denyRules: (config.denyRules || []).map((r) => decorateRule(r, 'denyRules')),
       hardCategories: config.hardCategories || [],
-      riskyThreshold: config.riskyThreshold || 3,
       judgeTimeoutMs: config.judgeTimeoutMs || 20000,
-      learning: { enabled: learning.enabled !== false },
       trustRoots: Array.isArray(config.trustRoots) ? config.trustRoots : [],
       projectTrust: Array.isArray(config.projectTrust) ? config.projectTrust : [],
-      sessionMemory: config.sessionMemory !== false,
-      promotionSessions: config.promotionSessions || 2,
-      graduationThreshold: config.graduationThreshold || 3,
-      graduationSessions: config.graduationSessions || 2,
-      twoStage: config.twoStage === true,
       shadow: config.shadow === true,
-      guard: config.guard === true,
-      semanticReuse: config.semanticReuse === true,
       denyEscalateConsecutive: config.denyEscalateConsecutive || 3,
       denyEscalateTotal: config.denyEscalateTotal || 20,
-      stage1Provider: config.stage1Provider || '',
-      stage1Model: config.stage1Model || '',
-      selfLearn: config.selfLearn !== false,
-      selfLearnThreshold: config.selfLearnThreshold || 3,
-      selfLearnSessions: config.selfLearnSessions || 1,
-      selfLearnMaxRules: config.selfLearnMaxRules || 50,
       onboarded: config.onboarded === true
-    },
-    graduation: Object.keys(memoryStore.graduation || {}).map((sig) => {
-      const g = memoryStore.graduation[sig]
-      return { signature: sig, tool: g.tool, mode: g.mode, count: g.count || 0, sessions: Object.keys(g.sessions || {}).length, lastTs: g.lastTs || 0 }
-    }).sort((a, b) => b.lastTs - a.lastTs),
-    learning: {
-      stats: learning.stats || {},
-      history: learning.history || {}
     },
     predefined: {
       denyKeywords: DEFAULT_DENY_KEYWORDS,
@@ -653,12 +497,12 @@ function ensureAutoApprovePreset() {
   }
 }
 
-/** 规则修改：op=add|remove|set，kind=allowRules|denyRules|denyKeywords|hardCategories|riskyThreshold|judgeTimeoutMs */
+/** 规则修改：op=add|remove|set，kind=allowRules|denyRules|denyKeywords|hardCategories|judgeTimeoutMs */
 function applyRuleOp(op, kind, value) {
   reloadConfig()
 
   // 数值类配置（阈值/超时）
-  if (kind === 'riskyThreshold' || kind === 'judgeTimeoutMs' || kind === 'graduationThreshold' || kind === 'graduationSessions' || kind === 'promotionSessions' || kind === 'denyEscalateConsecutive' || kind === 'denyEscalateTotal' || kind === 'selfLearnThreshold' || kind === 'selfLearnSessions' || kind === 'selfLearnMaxRules') {
+  if (kind === 'judgeTimeoutMs' || kind === 'denyEscalateConsecutive' || kind === 'denyEscalateTotal') {
     if (op !== 'set') return { ok: false, error: `${kind} 使用 set 操作` }
     const n = Number(value)
     if (!Number.isFinite(n) || n <= 0) return { ok: false, error: '无效数值' }
@@ -674,24 +518,6 @@ function applyRuleOp(op, kind, value) {
     saveJson(ALLOWLIST_PATH, config)
     return { ok: true, set: true, value: config.onboarded }
   }
-  if (kind === 'selfLearn') {
-    if (op !== 'set') return { ok: false, error: 'selfLearn 使用 set 操作' }
-    config.selfLearn = value === true
-    saveJson(ALLOWLIST_PATH, config)
-    return { ok: true, set: true, value: config.selfLearn }
-  }
-  if (kind === 'stage1Provider' || kind === 'stage1Model') {
-    if (op !== 'set') return { ok: false, error: kind + ' 使用 set 操作' }
-    config[kind] = String(value || '').trim()
-    saveJson(ALLOWLIST_PATH, config)
-    return { ok: true, set: true, value: config[kind] }
-  }
-  if (kind === 'twoStage') {
-    if (op !== 'set') return { ok: false, error: 'twoStage 使用 set 操作' }
-    config.twoStage = value !== false
-    saveJson(ALLOWLIST_PATH, config)
-    return { ok: true, set: true, value: config.twoStage }
-  }
   if (kind === 'shadow') {
     if (op !== 'set') return { ok: false, error: 'shadow 使用 set 操作' }
     config.shadow = value === true
@@ -699,53 +525,8 @@ function applyRuleOp(op, kind, value) {
     audit(`CONFIG  shadow → ${config.shadow}`)
     return { ok: true, set: true, value: config.shadow }
   }
-  if (kind === 'sessionMemory') {
-    if (op !== 'set') return { ok: false, error: 'sessionMemory 使用 set 操作' }
-    config.sessionMemory = value !== false
-    saveJson(ALLOWLIST_PATH, config)
-    return { ok: true, set: true, value: config.sessionMemory }
-  }
-
-  if (kind === 'guard') {
-    if (op !== 'set') return { ok: false, error: 'guard 使用 set 操作' }
-    config.guard = value === true
-    saveJson(ALLOWLIST_PATH, config)
-    audit(`CONFIG  guard → ${config.guard}`)
-    return { ok: true, set: true, value: config.guard }
-  }
-  if (kind === 'semanticReuse') {
-    if (op !== 'set') return { ok: false, error: 'semanticReuse 使用 set 操作' }
-    config.semanticReuse = value === true
-    saveJson(ALLOWLIST_PATH, config)
-    return { ok: true, set: true, value: config.semanticReuse }
-  }
-  if (kind === 'graduation') {
-    if (op !== 'remove') return { ok: false, error: 'graduation 仅支持 remove' }
-    const sig = String(value || '')
-    if (!sig || !memoryStore.graduation || !memoryStore.graduation[sig]) return { ok: false, error: '未找到该学习进度' }
-    delete memoryStore.graduation[sig]
-    saveJson(MEMORY_PATH, memoryStore)
-    audit(`CONFIG  graduation - ${sig}`)
-    return { ok: true, removed: true }
-  }
   const list = config[kind]
-  if (!Array.isArray(list)) {
-    // 学习状态终止：kind='learning'，value=key（tool|mode|category）
-    if (kind === 'learning') {
-      if (op !== 'remove') return { ok: false, error: 'learning 仅支持 remove' }
-      const key = String(value || '').trim()
-      if (!key) return { ok: false, error: 'key 不能为空' }
-      if (learning.stats[key] !== undefined || learning.history[key] !== undefined) {
-        delete learning.stats[key]
-        delete learning.history[key]
-        saveJson(LEARNING_PATH, learning)
-        audit(`LEARN   ${key} 用户终止学习`)
-        return { ok: true, removed: true }
-      }
-      return { ok: false, error: '未找到该学习项' }
-    }
-    return { ok: false, error: `未知规则类型: ${kind}` }
-  }
+  if (!Array.isArray(list)) return { ok: false, error: `未知规则类型: ${kind}` }
 
   if (op === 'set') {
     const v = value || {}
@@ -924,28 +705,13 @@ function normalizeConfig(raw) {
   cfg.allowRules = (cfg.allowRules || DEFAULT_ALLOW_RULES).map((rule) => decorateRule(rule, 'allowRules'))
   cfg.denyRules = cfg.denyRules || []
   cfg.hardCategories = cfg.hardCategories || DEFAULT_HARD_CATEGORIES
-  cfg.riskyThreshold = cfg.riskyThreshold || 3
   cfg.judgeTimeoutMs = cfg.judgeTimeoutMs || 20000
-  cfg.learning = cfg.learning || { enabled: true }
   cfg.trustRoots = Array.isArray(cfg.trustRoots) ? cfg.trustRoots : []
   cfg.projectTrust = Array.from(new Set((Array.isArray(cfg.projectTrust) ? cfg.projectTrust : []).map(normalizeProjectRootPath).filter(Boolean))).slice(0, 20)
-  cfg.sessionMemory = cfg.sessionMemory !== false
-  cfg.promotionSessions = Number.isFinite(cfg.promotionSessions) && cfg.promotionSessions > 0 ? cfg.promotionSessions : 2
-  cfg.graduationThreshold = Number.isFinite(cfg.graduationThreshold) && cfg.graduationThreshold > 0 ? cfg.graduationThreshold : 3
-  cfg.graduationSessions = Number.isFinite(cfg.graduationSessions) && cfg.graduationSessions > 0 ? cfg.graduationSessions : 2
-  cfg.twoStage = cfg.twoStage === true
   cfg.shadow = cfg.shadow === true
-  cfg.guard = cfg.guard === true
-  cfg.semanticReuse = cfg.semanticReuse === true
   cfg.denyEscalateConsecutive = Number.isFinite(cfg.denyEscalateConsecutive) && cfg.denyEscalateConsecutive > 0 ? cfg.denyEscalateConsecutive : 3
   cfg.denyEscalateTotal = Number.isFinite(cfg.denyEscalateTotal) && cfg.denyEscalateTotal > 0 ? cfg.denyEscalateTotal : 20
-  cfg.stage1Provider = typeof cfg.stage1Provider === 'string' ? cfg.stage1Provider : ''
-  cfg.stage1Model = typeof cfg.stage1Model === 'string' ? cfg.stage1Model : ''
-  cfg.selfLearn = cfg.selfLearn === undefined ? true : cfg.selfLearn === true
   cfg.onboarded = cfg.onboarded === true
-  cfg.selfLearnThreshold = Number.isFinite(cfg.selfLearnThreshold) && cfg.selfLearnThreshold > 0 ? cfg.selfLearnThreshold : 3
-  cfg.selfLearnSessions = Number.isFinite(cfg.selfLearnSessions) && cfg.selfLearnSessions > 0 ? cfg.selfLearnSessions : 1
-  cfg.selfLearnMaxRules = Number.isFinite(cfg.selfLearnMaxRules) && cfg.selfLearnMaxRules > 0 ? cfg.selfLearnMaxRules : 50
   return cfg
 }
 
@@ -957,28 +723,13 @@ if (!config || typeof config !== 'object') {
     allowRules: DEFAULT_ALLOW_RULES,
     denyRules: [],
     hardCategories: DEFAULT_HARD_CATEGORIES,
-    riskyThreshold: 3,
     judgeTimeoutMs: 20000,
-    learning: { enabled: true },
     trustRoots: [],
     projectTrust: [],
-    sessionMemory: true,
-    promotionSessions: 2,
-    graduationThreshold: 3,
-    graduationSessions: 2,
-    twoStage: false,
     shadow: false,
-    guard: false,
-    semanticReuse: false,
     denyEscalateConsecutive: 3,
     denyEscalateTotal: 20,
-    stage1Provider: '',
-    stage1Model: '',
-    selfLearn: true,
-    onboarded: false,
-    selfLearnThreshold: 3,
-    selfLearnSessions: 1,
-    selfLearnMaxRules: 50
+    onboarded: false
   }
   saveJson(ALLOWLIST_PATH, config)
 } else {
@@ -994,7 +745,6 @@ function reloadConfig() {
     const prev = config
     config = normalizeConfig(disk)
     if (!config.version) config.version = prev.version || 3
-    learning.enabled = config.learning.enabled !== false
   }
 }
 
@@ -1036,25 +786,6 @@ function recordOutcome(sid, tool, mode, reason, justification, category, outcome
   }
   if (rejectCounters.size > 100) { const first = rejectCounters.keys().next().value; rejectCounters.delete(first) }
 }
-// ---- 自动学习：会话内批准记忆 + 跨会话晋升 + 负反馈（无需人工点击） ----
-let memoryStore = loadJson(MEMORY_PATH, { cross: {} })
-if (!memoryStore || typeof memoryStore !== 'object') memoryStore = { cross: {} }
-if (!memoryStore.cross || typeof memoryStore.cross !== 'object') memoryStore.cross = {}
-if (!memoryStore.graduation || typeof memoryStore.graduation !== 'object') memoryStore.graduation = {}
-if (!memoryStore.selfLearn || typeof memoryStore.selfLearn !== 'object') memoryStore.selfLearn = {}
-const sessionMemory = new Map() // sessionId -> Map<sig, {tool, mode, fp, category, ts}>
-const MEMORY_TTL_MS = 12 * 60 * 60 * 1000
-function memoryKey(tool, mode, fp) { return `${tool}|${mode || 'none'}|${String(fp || '')}` }
-function sessionMemoryHit(sessionId, tool, mode, fp) {
-  if (!config.sessionMemory || !fp) return null
-  const m = sessionMemory.get(sessionId)
-  if (!m) return null
-  const entry = m.get(memoryKey(tool, mode, fp))
-  if (!entry) return null
-  if (Date.now() - entry.ts > MEMORY_TTL_MS) { m.delete(memoryKey(tool, mode, fp)); return null }
-  if (entry.category !== 'neutral') return null
-  return entry
-}
 // 构造学习/拒绝规则：命令意图优先用 commandPattern + cwdPrefix，旧路径指纹用 contains。
 function buildRule(tool, mode, category, fp, cmd, description, source) {
   const rule = { tool, category }
@@ -1085,237 +816,6 @@ function hasRule(list, rule) {
   return (list || []).some((r) => sameRule(r, rule))
 }
 
-function rememberApproved(sessionId, tool, mode, fp, category, justification, cmd) {
-  if (!config.sessionMemory || category !== 'neutral' || !fp) return null
-  let m = sessionMemory.get(sessionId)
-  if (!m) { m = new Map(); sessionMemory.set(sessionId, m) }
-  m.set(memoryKey(tool, mode, fp), { tool, mode, fp, category, ts: Date.now() })
-  const key = memoryKey(tool, mode, fp)
-  const prev = memoryStore.cross[key] || { tool, mode, fp, category, sessions: {}, count: 0, lastTs: 0 }
-  prev.sessions = prev.sessions || {}
-  prev.sessions[sessionId] = Date.now()
-  prev.count = (prev.count || 0) + 1
-  prev.lastTs = Date.now()
-  memoryStore.cross[key] = prev
-  saveJson(MEMORY_PATH, memoryStore)
-  const sessions = Object.keys(prev.sessions).length
-  // 跨会话沉淀接受路径指纹或已识别的安全命令意图，避免把泛词（如 commit/review）变成全局白名单
-  const safeForRule = /[\/~]/.test(String(fp)) || Boolean(cmd && cmd.eligible)
-  const commandCtx = cmd && cmd.eligible ? { pattern: cmd.pattern, cwd: cmd.cwd } : null
-  const denyHit = (config.denyRules || []).some((r) => matchRule([r], tool, mode, 'neutral', justification, commandCtx))
-  const intentOk = explicitIntent(justification)
-  const requiredSessions = intentOk ? (config.promotionSessions || 2) : Math.max((config.promotionSessions || 2) + 1, 3)
-  if (sessions >= requiredSessions && safeForRule && !denyHit) {
-    const rule = buildRule(tool, mode, 'neutral', fp, cmd, '自动沉淀：跨会话人工确认', 'learned')
-    if (!hasRule(config.allowRules, rule)) {
-      config.allowRules.push(rule)
-      saveJson(ALLOWLIST_PATH, config)
-      audit(`PROMOTE ${key} 跨会话 ${sessions} 次人工确认，已沉淀白名单 ${JSON.stringify(rule)}`)
-    }
-    return { promoted: true, sessions }
-  }
-  if (sessions >= (config.promotionSessions || 2) && (!safeForRule || denyHit || !intentOk)) {
-    audit(`PROMOTE-SKIP ${key} sessions=${sessions} path=${safeForRule} deny=${denyHit} intent=${intentOk}`)
-  }
-  return { promoted: false, sessions }
-}
-// 签名宽窄闸门：自学习/自动毕业都不许把「过宽目录类」变成免确认通道。
-// 规则级白名单在硬风险类目（凭据/删除/系统）之前生效，所以 ~/*、/* 这类签名一旦毕业，
-// 就等于绕开人工闸门放行整个目录；敏感目录（凭据、插件代码、系统目录、他人主目录）连 3 次 SAFE 也不学。
-// 判定前先归一化目录：展开 ~ → 消解 .. 与 // → 目录存在时再 realpath（解决大小写与符号链接，
-// 例如 /etc → /private/etc），否则 `/tmp/../etc/*`、`//etc/*`、`~/.SSH/*` 都能绕过敏感清单。
-const SELFLEARN_DENY_DIRS = [
-  '~/.ssh', '~/.aws', '~/.gnupg', '~/.kube', '~/.config', '~/.dsh',
-  '~/.password-store', '~/.local/share/keyrings', '~/Library',
-  '/etc', '/private/etc', '/usr', '/bin', '/sbin', '/Library', '/System',
-  '/Applications', '/opt', '/var/db', '/var/log', '/private/var/db', '/private/var/log',
-  '/boot', '/proc', '/sys', '/var/root',
-]
-function patternDir(pattern) {
-  const s = String(pattern || '')
-  const cut = s.lastIndexOf('/*')
-  return cut < 0 ? s : s.slice(0, cut)
-}
-function canonicalVariants(p) {
-  const variants = new Set([resolvePath(p)])
-  try { variants.add(realpathSync(resolvePath(p))) } catch { /* 目录尚不存在时保留字面路径 */ }
-  return Array.from(variants)
-}
-let denyVariantsCache = null
-function denyDirVariants() {
-  if (!denyVariantsCache) {
-    denyVariantsCache = SELFLEARN_DENY_DIRS.map((entry) => canonicalVariants(resolveAbsPath(entry, '')).map((p) => p.toLowerCase()))
-  }
-  return denyVariantsCache
-}
-function relToHome(p, home) {
-  if (p === home) return '~'
-  return p.startsWith(home + sep) ? '~' + p.slice(home.length) : p
-}
-// 返回空串表示可学习；否则返回不可学习的原因（用于审计）
-export function signatureTooBroad(patterns) {
-  const list = Array.isArray(patterns) ? patterns : []
-  if (list.length === 0) return 'no-pattern'
-  const home = homedir()
-  let homeReal = home
-  try { homeReal = realpathSync(home) } catch { /* 家目录不可解析时按字面值比较 */ }
-  for (const pattern of list) {
-    const dir = patternDir(pattern)
-    if (!dir || dir === '/') return `too-broad ${pattern}`
-    let tooBroad = false
-    let otherHome = false
-    for (const variant of canonicalVariants(resolveAbsPath(dir, ''))) {
-      // home 本身可能是符号链接（如 /home → /var/home），字面与 realpath 两种写法都要能映射回 ~
-      const rel = (variant.startsWith(home) || variant.startsWith(homeReal) ? relToHome(variant, variant.startsWith(homeReal) && !variant.startsWith(home + sep) ? homeReal : home) : variant).toLowerCase()
-      if (!rel.startsWith('~')) {
-        if (/^\/(users|home)(\/|$)/.test(rel) || /^\/root(\/|$)/.test(rel)) otherHome = true
-      }
-      const low = variant.toLowerCase()
-      const sensitive = denyDirVariants().some((dirs) => dirs.some((d) => low === d || low.startsWith(d + '/')))
-      if (sensitive) return `sensitive ${pattern}`
-      const segs = rel.split('/').filter(Boolean)
-      // 深度以「~ 或 / 为根」计算：不足两层（~/*、/*、/tmp/*）没有区分度
-      if (segs.length < 2) tooBroad = true
-      // 家目录下第一段是隐藏目录（~/.docker、~/.m2、~/.cargo、~/.gem、~/.android、~/.terraform.d 等，
-      // 含其子目录如 ~/.docker/keys、~/.m2/repository）一律不可学：这类目录存凭据或可注入构建的缓存，
-      // 清单式兜底穷举不完；更深的隐藏段（~/proj/.cache/...、~/claude_sandbox/.../.tmp）不拦，避免误杀工作区
-      if (segs.length >= 2 && segs[0] === '~' && segs[1].startsWith('.')) return `hidden-dir ${pattern}`
-    }
-    if (otherHome) return `other-home ${pattern}`
-    if (tooBroad) return `too-broad ${pattern}`
-  }
-  return ''
-}
-const selfLearnSkipAudited = new Set()
-function auditSkipOnce(tag, sig, reason) {
-  const key = `${tag}|${sig}|${reason}`
-  if (selfLearnSkipAudited.has(key) || selfLearnSkipAudited.size >= 500) return
-  selfLearnSkipAudited.add(key)
-  audit(`${tag} ${sig} 签名不可学习：${reason}`)
-}
-// 自学习：从 Flash 的 SAFE 判定中学习（不需要人工确认）；有路径签名、无拒绝历史、跨会话才毕业
-function recordSelfObservation(sessionId, toolName, mode, justification, eventId) {
-  if (config.selfLearn !== true) return null
-  const sig = opSignature(toolName, mode, justification)
-  if (!sig) return null
-  const tooBroad = signatureTooBroad(signaturePaths(justification))
-  if (tooBroad) {
-    auditSkipOnce('SELFLEARN-SKIP', sig, tooBroad)
-    return { graduated: false, skipped: tooBroad }
-  }
-  const denyHit = (config.denyRules || []).some((r) => matchRule([r], toolName, mode, 'neutral', justification))
-  if (denyHit) return null
-  const prev = memoryStore.selfLearn[sig] || {
-    tool: toolName, mode: mode || '', patterns: signaturePaths(justification),
-    count: 0, sessions: {}, events: [], lastTs: 0,
-  }
-  prev.sessions = prev.sessions || {}
-  prev.sessions[sessionId] = Date.now()
-  prev.count = (prev.count || 0) + 1
-  prev.lastTs = Date.now()
-  prev.events = (prev.events || []).concat(eventId === undefined ? [] : [eventId]).slice(-10)
-  memoryStore.selfLearn[sig] = prev
-  saveJson(MEMORY_PATH, memoryStore)
-  const threshold = config.selfLearnThreshold || 5
-  const sessions = Object.keys(prev.sessions).length
-  if (prev.count >= threshold && sessions >= (config.selfLearnSessions || 2)) {
-    const exists = (config.allowRules || []).some((r) => r && r.signature === sig && (r.graduation || r.source === 'self-learned'))
-    if (!exists) {
-      const selfCount = (config.allowRules || []).filter((r) => r && r.source === 'self-learned').length
-      if (selfCount >= (config.selfLearnMaxRules || 50)) {
-        audit(`SELFLEARN-CAP ${sig} 已达自学习规则上限 ${config.selfLearnMaxRules || 50}`)
-        return { graduated: false, count: prev.count, sessions, capped: true }
-      }
-      const rule = {
-        tool: toolName, signature: sig, source: 'self-learned',
-        description: `自学习：Flash 连续 SAFE ${prev.count} 次（${sessions} 个会话）`,
-        createdAt: Date.now(), hitCount: 0, evidenceEventIds: (prev.events || []).slice(-5),
-      }
-      if (mode) rule.mode = mode
-      config.allowRules.push(rule)
-      saveJson(ALLOWLIST_PATH, config)
-      audit(`SELFLEARN ${sig} count=${prev.count} sessions=${sessions} 已沉淀自学习规则`)
-    }
-    return { graduated: true, count: prev.count, sessions }
-  }
-  return { graduated: false, count: prev.count, sessions }
-}
-function recordSignatureApproval(sessionId, toolName, mode, justification) {
-  const sig = opSignature(toolName, mode, justification)
-  if (!sig) return null
-  const prev = memoryStore.graduation[sig] || {
-    tool: toolName, mode: mode || '', patterns: signaturePaths(justification),
-    count: 0, sessions: {}, lastTs: 0,
-  }
-  prev.sessions = prev.sessions || {}
-  prev.sessions[sessionId] = Date.now()
-  const fpNow = extractOperationFingerprint(justification) || ''
-  prev.fps = Array.isArray(prev.fps) ? prev.fps : []
-  if (fpNow && prev.fps.indexOf(fpNow) < 0) prev.fps.push(fpNow)
-  prev.count = (prev.count || 0) + 1
-  prev.lastTs = Date.now()
-  memoryStore.graduation[sig] = prev
-  saveJson(MEMORY_PATH, memoryStore)
-  const threshold = config.graduationThreshold || 3
-  const sessions = Object.keys(prev.sessions).length
-  const distinctFps = (prev.fps || []).length
-  const denyHit = (config.denyRules || []).some((r) => matchRule([r], toolName, mode, 'neutral', justification))
-  const intentOk = explicitIntent(justification)
-  const needCount = intentOk ? threshold : threshold + 1
-  if (prev.count >= needCount && sessions >= (config.graduationSessions || 2) && distinctFps >= 2 && !denyHit) {
-    const tooBroad = signatureTooBroad(prev.patterns || signaturePaths(justification))
-    if (tooBroad) {
-      auditSkipOnce('GRADUATE-SKIP', sig, tooBroad)
-      return { graduated: false, count: prev.count, sessions, skipped: tooBroad }
-    }
-    const exists = (config.allowRules || []).some((r) => r && r.graduation && r.signature === sig)
-    if (!exists) {
-      const rule = {
-        tool: toolName, graduation: true, signature: sig,
-        description: `自动毕业：同类操作累计 ${prev.count} 次人工确认（${sessions} 个会话）`,
-        source: 'graduated',
-        createdAt: Date.now(),
-        hitCount: 0,
-      }
-      if (mode) rule.mode = mode
-      config.allowRules.push(rule)
-      saveJson(ALLOWLIST_PATH, config)
-      audit(`GRADUATE ${sig} count=${prev.count} sessions=${sessions} 已沉淀毕业规则`)
-    }
-    return { graduated: true, count: prev.count, sessions }
-  }
-  if (prev.count >= threshold && (distinctFps < 2 || denyHit || !intentOk)) {
-    audit(`GRADUATE-SKIP ${sig} count=${prev.count} sessions=${sessions} fps=${distinctFps} deny=${denyHit} intent=${intentOk}`)
-  }
-  return { graduated: false, count: prev.count, sessions }
-}
-function demoteLearned(tool, mode, fp, why, justification, cmd) {
-  let removed = 0
-  if (fp) {
-    const before = (config.allowRules || []).length
-    config.allowRules = (config.allowRules || []).filter((r) => !(
-      r && r.tool === tool && (r.mode || '') === (mode || '') &&
-      (String(r.contains || '') === fp || (cmd && cmd.eligible && String(r.commandPattern || '') === cmd.pattern && isPathWithin(cmd.cwd, r.cwdPrefix || '')))
-    ))
-    removed += before - config.allowRules.length
-    const key = memoryKey(tool, mode, fp)
-    if (memoryStore.cross[key]) { delete memoryStore.cross[key]; saveJson(MEMORY_PATH, memoryStore); removed += 1 }
-    for (const m of sessionMemory.values()) m.delete(key)
-    const sig = opSignature(tool, mode, justification)
-    if (sig) {
-      if (memoryStore.graduation[sig]) { delete memoryStore.graduation[sig]; saveJson(MEMORY_PATH, memoryStore); removed += 1 }
-      if (memoryStore.selfLearn[sig]) { delete memoryStore.selfLearn[sig]; saveJson(MEMORY_PATH, memoryStore); removed += 1 }
-      const beforeSig = (config.allowRules || []).length
-      config.allowRules = (config.allowRules || []).filter((r) => !(r && r.signature === sig && (r.graduation || r.source === 'self-learned')))
-      removed += beforeSig - config.allowRules.length
-    }
-    if (removed) {
-      saveJson(ALLOWLIST_PATH, config)
-      audit(`NEGATIVE ${tool} mode=${mode || 'none'} fp=${fp} why=${why} 已撤销 ${removed} 条学习记录/规则`)
-    }
-  }
-  return removed
-}
 function trustHit(justification) {
   const roots = Array.isArray(config.trustRoots) ? config.trustRoots : []
   if (roots.length === 0) return null
@@ -1384,23 +884,6 @@ function projectTrustHit(toolName, justification, argsText, commandCtx, sessionC
     if (paths.every((p) => isPathWithin(realPathForCheck(resolveAbsPath(p, sessionCwd)), realRoot))) return root
   }
   return null
-}
-
-const learning = loadJson(LEARNING_PATH, { enabled: true, stats: {}, history: {} })
-// enabled 以 allowlist.json 的 learning 段为单一配置源（旧 learning.json 的 enabled 仅作兼容回退）
-learning.enabled = config.learning ? config.learning.enabled !== false : learning.enabled !== false
-learning.stats = learning.stats || {}
-// history：每个 key 最近人工确认过的操作样本（最多 10 个）：
-//   { fp: 操作指纹（路径/文件名/项目名，可空）, ctx: 操作背景和目的（justification 摘要） }
-// 供「flash 第三方同类验证」判断新操作是否与已确认样本同类。
-// 兼容旧格式：字符串数组 → { fp, ctx } 对象数组
-learning.history = learning.history || {}
-for (const k of Object.keys(learning.history)) {
-  if (!Array.isArray(learning.history[k])) learning.history[k] = []
-  learning.history[k] = learning.history[k]
-    .map((s) => typeof s === 'string' ? { fp: s, ctx: s } : s)
-    .filter((s) => s && typeof s === 'object')
-    .slice(-10)
 }
 
 function looksDeny(text) {
@@ -1696,10 +1179,6 @@ function matchRule(rules, toolName, mode, category, justification, commandCtx, o
   return null
 }
 
-// 用户意图信号：理由里是否明确说明是用户要求（用于学习晋升/毕业的额外证据）
-function explicitIntent(text) {
-  return /用户(要求|指示|选择|确认|同意|批准|让我|要求我)|按用户|用户已|用户同意|user (asked|requested|approved|confirmed)/i.test(String(text || ''))
-}
 // 工具参数脱敏 + 截断（送给 Flash 判定用）
 function redactArgs(text) {
   let out = String(text || '')
@@ -1728,7 +1207,7 @@ function ruleSuggestion(rule) {
   const c = String(rule && rule.contains || '')
   const hasPath = /[\/~]/.test(c)
   if (!rule.tool) return '补上 tool 限定（如 bash/edit），并把 contains 换成具体路径或文件名'
-  if (c && !hasPath) return '删除该规则，改为对具体操作点「记住」生成路径指纹；或在 ⑦ 规则库 → 信任目录 添加或配置 trustRoots 限定目录'
+  if (c && !hasPath) return '删除该规则，改为对具体操作点「记住」生成路径指纹；或在 ⑤ 规则库 → 信任目录 添加或配置 trustRoots 限定目录'
   if (rule.mode === 'danger-full-access' && !c) return '加 contains（具体路径）或改用 trustRoots'
   return '收窄条件（tool + mode + 具体路径/文件名）'
 }
@@ -1797,14 +1276,6 @@ function touchRuleHit(rule) {
     saveJson(ALLOWLIST_PATH, config)
   } catch { /* 统计失败不影响放行 */ }
 }
-// 计数/学习 key：tool|mode|category；可识别的 bash 命令再追加真实命令意图 + cwd。
-// 这样 `npm test` 与 `npm publish` 不会共享同一个计数（后者也不会进入可学习白名单）。
-function learnKey(toolName, mode, category, cmd) {
-  const base = `${toolName}|${mode || 'none'}|${category || 'none'}`
-  if (cmd && cmd.eligible && cmd.pattern) return `${base}|cmd=${cmd.pattern}|cwd=${cmd.cwd}`
-  return base
-}
-
 // 从 justification 提取「操作指纹」：路径 / 文件名 / 项目名等有区分度的片段。
 // 沉淀/拒绝规则必须携带指纹，避免宽规则（如 edit+danger 放行所有工作区外编辑）
 // 误放行用户未确认过的其他操作。提取不到 → 返回 null（调用方决定不沉淀）。
@@ -2259,13 +1730,12 @@ export default {
               audit(`REVERT  event=${eventId} session=${sessionId} via=${result.via || 'none'} | ${event.justification ? event.justification.slice(0, 80) : ''}`)
               if (result.ok) {
                 const fp = extractOperationFingerprint(event.justification || event.reason || '')
-                const removed = demoteLearned(event.tool, event.mode, fp, 'revert', event.justification || event.reason || '')
                 const negRule = { tool: event.tool }
                 if (event.mode) negRule.mode = event.mode
                 if (fp) negRule.contains = fp
                 const dup = (config.denyRules || []).some((r) => r.tool === negRule.tool && r.mode === negRule.mode && r.contains === negRule.contains)
                 if (!dup) { config.denyRules.push(negRule); saveJson(ALLOWLIST_PATH, config) }
-                audit(`NEGATIVE revert event=${eventId} removed=${removed} → 撤销操作已降级为永久人工`)
+                audit(`NEGATIVE revert event=${eventId} → 撤销操作已降级为永久人工`)
               }
               send(res, result.ok ? 200 : 500, result)
             } catch (e) {
@@ -2365,7 +1835,7 @@ export default {
 
     /**
      * 底层 flash 调用：流式请求并累积文本输出（可取消）。
-     * 由 judgeOnce / verifySimilarity 共用；异常向上抛，由 withRetry 决定重试或降级。
+     * 由 judgeOnce 共用；异常向上抛，由 withRetry 决定重试或降级。
      * @returns {Promise<string>} 模型原始输出文本
      */
     const callFlash = async (userText, systemPrompt, signal, maxTokens, modelOverride) => {
@@ -2412,32 +1882,6 @@ export default {
       throw lastError
     }
 
-    /**
-     * 单次 flash 判定：输出 SAFE 或 RISKY:<category>。
-     * @returns {Promise<{verdict:'safe'|'risky', category?:string}>}
-     */
-    const STAGE1_PROMPT = [
-      '你是操作风险快筛器。只输出一个词：ALLOW 或 REVIEW。',
-      '判断依据是「工具调用参数」里的实际动作，而不是请求的沙箱模式。',
-      'ALLOW：明确只读或可回补的常规操作，例如 cat/ls/head/grep、读取文件、在测试/临时目录写入、常规编辑。',
-      'REVIEW：删除/覆盖、凭据/密钥、远程或生产、系统路径、批量、参数缺失、任何拿不准的情况。',
-      '拿不准时输出 REVIEW；不要解释，只输出一个词。'
-    ].join('\n')
-    const stage1Once = async (toolName, mode, justification, signal, toolArgs) => {
-      const user = [
-        `工具: ${toolName}`,
-        `目标沙箱模式: ${mode || '(非越界审批)'}`,
-        toolArgs ? `工具调用参数:\n${toolArgs}` : '',
-        `操作理由: ${justification || '(无说明)'}`,
-        '',
-        '输出 ALLOW 或 REVIEW。'
-      ].filter(function (x) { return x !== '' }).join('\n')
-      const override = (config.stage1Provider && config.stage1Model) ? { provider: config.stage1Provider, model: config.stage1Model } : null
-      const text = (await callFlash(user, STAGE1_PROMPT, signal, 8, override)).trim().toUpperCase()
-      if (text.indexOf('REVIEW') >= 0) return { verdict: 'review' }
-      if (text.indexOf('ALLOW') >= 0) return { verdict: 'allow' }
-      return { verdict: 'review', unparsed: true }
-    }
     const judgeOnce = async (toolName, mode, justification, signal, toolArgs) => {
       const user = [
         `工具: ${toolName}`,
@@ -2464,72 +1908,10 @@ export default {
       throw new Error('flash 输出无法解析: ' + JSON.stringify(text.slice(0, 120)))
     }
 
-    const SIMILARITY_PROMPT = [
-      '你是操作意图一致性判断器。用户已人工批准过一些操作（同一工具、同一沙箱模式的例行操作），现在要判断一个新请求是否属于同类。',
-      '',
-      '你将收到：',
-      '- 用户已批准的操作样本（包含操作背景、目的和真实参数）',
-      '- 一个新操作的背景、目的和真实参数',
-      '',
-      '判断规则：',
-      '- 先比较工具：工具不同 → DIFFERENT。',
-      '- 如果工具是 bash：必须 program 相同（git、npm、gh 等），否则 DIFFERENT；再比较子命令和关键参数。',
-      '- 不能只因为操作理由（justification）措辞相似就判 SAME；理由只是辅助，真实参数才是主体。',
-      '- SAME：新操作与某个样本属于同类操作——操作对象（同一文件/目录/项目/配置/系统）或目的（同一类例行维护、同一次任务的延续）一致或高度相似。',
-      '- DIFFERENT：新操作的操作对象、程序或目的与所有样本明显不同（不同文件/不同系统/不同命令/不同性质的操作）。',
-      '',
-      '只输出一个词：SAME 或 DIFFERENT。拿不准时输出 DIFFERENT。不要输出任何其他内容。'
-    ].join('\n')
-
-    /**
-     * 单次「第三方同类验证」：把本次操作的背景和目的 + 用户历史确认样本给 flash，
-     * 判断是否属于已确认的同类操作（语义级，不依赖关键词）。
-     * @returns {Promise<{verdict:'same'|'different'}>}
-     */
-    const verifySimilarity = async (toolName, mode, justification, samples, judgeArgs, commandCtx, signal) => {
-      // P1 硬约束：同一工具；bash 还必须同一 program。程序不同时不经模型，直接 DIFFERENT。
-      if (toolName === 'bash' && commandCtx && commandCtx.program) {
-        const samplePrograms = samples
-          .map((s) => String(s.commandPattern || '').split(/\s+/)[0])
-          .filter(Boolean)
-        if (samplePrograms.length > 0 && !samplePrograms.includes(commandCtx.program)) {
-          return { verdict: 'different', reason: 'program-mismatch' }
-        }
-      }
-      const sampleLines = samples
-        .map((s, i) => {
-          const parts = [`样本${i + 1}: ${s.ctx || s.fp || '(无描述)'}`]
-          if (s.args) parts.push(`参数: ${s.args}`)
-          return parts.join('\n')
-        })
-        .join('\n')
-      const user = [
-        `工具: ${toolName}`,
-        `目标沙箱模式: ${mode || '(非越界审批)'}`,
-        toolName === 'bash' && commandCtx ? `本次命令 program: ${commandCtx.program}` : '',
-        '',
-        '【用户已批准的操作样本】',
-        sampleLines || '（无样本）',
-        '',
-        '【本次新操作】',
-        `操作理由: ${justification || '(无说明)'}`,
-        judgeArgs ? `真实参数:\n${judgeArgs}` : '',
-        '',
-        '请判断：新操作是否与某个已批准样本属于同类操作？输出 SAME 或 DIFFERENT。'
-      ].filter(function (x) { return x !== '' }).join('\n')
-      const text = await callFlash(user, SIMILARITY_PROMPT, signal)
-      const trimmed = text.trim().toUpperCase()
-      if (trimmed.includes('DIFFERENT')) return { verdict: 'different' }
-      if (trimmed.includes('SAME')) return { verdict: 'same' }
-      // 无法判断 → 按 different（fail-safe：验证不了就人工）
-      if (/无法判断|不确定|无法确定|UNCERTAIN/i.test(text)) return { verdict: 'different' }
-      throw new Error('同类验证输出无法解析: ' + JSON.stringify(text.slice(0, 120)))
-    }
-
     /**
      * 通用超时 + 重试包装：runFn(signal) 返回结果对象；
      * 超时 abort 并重试 1 次，仍失败 → { failed: true }（调用方按 fail-safe 处理）。
-     * judgeOnce / verifySimilarity 共用；rejection 在 race 内消化（防 unhandled rejection）。
+     * judgeOnce 共用；rejection 在 race 内消化（防 unhandled rejection）。
      */
     const withRetry = async (runFn, label) => {
       const timeoutMs = config.judgeTimeoutMs || 20000
@@ -2571,40 +1953,9 @@ export default {
 
     /** flash 风险判定（带超时重试）：失败 → { verdict:'risky', category:'neutral', failed:true }（fail-safe） */
     const judgeWithFlash = async (toolName, mode, justification, toolArgs) => {
-      if (config.twoStage === true) {
-        const fast = await withRetry((signal) => stage1Once(toolName, mode, justification, signal, toolArgs), 'fast 快筛')
-        if (!fast.failed && fast.verdict === 'allow') return { verdict: 'safe', stage: 'fast' }
-        audit(`STAGE1  review${fast.failed ? '（快筛失败，转复评）' : ''}`)
-      }
       const result = await withRetry((signal) => judgeOnce(toolName, mode, justification, signal, toolArgs), 'flash 判断')
-      if (result.failed) return { verdict: 'risky', category: 'neutral', timedOut: true, failed: true, stage: 'deep' }
-      return Object.assign({ stage: 'deep' }, result)
-    }
-
-    /** 同类验证（带超时重试）：失败 → { verdict:'different', failed:true }（fail-safe：验证失败按不同类处理） */
-    const verifySimilarityWithRetry = async (toolName, mode, justification, samples, judgeArgs, commandCtx) => {
-      const result = await withRetry((signal) => verifySimilarity(toolName, mode, justification, samples, judgeArgs, commandCtx, signal), '同类验证')
-      if (result.failed) return { verdict: 'different', failed: true }
+      if (result.failed) return { verdict: 'risky', category: 'neutral', timedOut: true, failed: true }
       return result
-    }
-
-    /** 记录一次人工批准的样本（{fp, ctx, args}）；命令意图存在时用它作为指纹；同指纹覆盖旧样本 */
-    const recordSample = (key, justification, cmd, argsText) => {
-      const fp = cmd && cmd.eligible ? cmd.pattern : extractOperationFingerprint(justification)
-      const prefix = cmd && cmd.eligible ? `命令：${cmd.pattern}（目录：${cmd.cwd}）；` : ''
-      const ctx = String(prefix + String(justification || '')).slice(0, 200)
-      const list = (learning.history[key] || []).slice()
-      const idx = fp ? list.findIndex((s) => s.fp === fp) : -1
-      const item = { fp, ctx }
-      if (argsText) item.args = String(argsText).slice(0, 600)
-      if (cmd && cmd.eligible) {
-        item.commandPattern = cmd.pattern
-        item.cwd = cmd.cwd
-      }
-      if (idx >= 0) list[idx] = item
-      else list.push(item)
-      learning.history[key] = list.slice(-10)
-      return fp
     }
 
     ctx.on('approval/request', async (req, next) => {
@@ -2636,9 +1987,6 @@ export default {
         const commandPattern = commandCtx ? commandCtx.pattern : ''
         // Shadow 模式：命中“本可自动放行”时只记录候选，仍转人工；不写规则/学习/快照
         const shadowMode = config.shadow === true
-        // 执行止损调试日志：只写 audit.log，不改变任何判定
-        observeGuardCandidate(sessionId, toolName, mode, justification, judgeArgs, sessionCwd)
-
         // 转人工统一处理：记录 pending → 交下游（web answerer）→ 记录终态事件（关闭提示条）
         const forwardToHuman = async (sid, tName, tMode, rsn, jst, cat, why) => {
           recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-pending', { kind: 'manual-pending', category: cat || '', path: why, args: judgeArgs, cwd: sessionCwd, commandPattern })
@@ -2653,7 +2001,7 @@ export default {
         }
 
         // Shadow 候选：记录“如果关闭 Shadow，这次会走哪条自动放行路径”，然后仍转人工。
-        // 关键约束：不 touch 规则命中数、不写 learning.json、不生成快照。
+        // 关键约束：不 touch 规则命中数、不写规则、不生成快照。
         const shadowForward = async (sid, tName, tMode, rsn, jst, cat, path) => {
           recordApprovalEvent(sid, tName, tMode, rsn, jst, 'shadow-candidate', {
             kind: 'shadow-candidate', category: cat || '', path, wouldPath: path,
@@ -2714,16 +2062,6 @@ export default {
           return 'allowed-once'
         }
 
-        // 2b. 会话内记忆：本会话人工确认过的同指纹操作 → 直接放行（零点击，会话级）
-        const earlyFp = commandPattern || extractOperationFingerprint(justification)
-        const memEntry = sessionMemoryHit(sessionId, toolName, mode, earlyFp)
-        if (memEntry) {
-          if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'session-memory')
-          audit(`SESSIONMEM ${toolName} mode=${mode || 'none'} fp=${earlyFp}`)
-          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'session-memory', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
-          return 'allowed-once'
-        }
-
         // 2. 白名单层：命中规则 → 直接放行（确定性，不过 flash）
         const matchedRule = matchRule(config.allowRules, toolName, mode, null, justification, commandCtx)
         if (matchedRule) {
@@ -2735,13 +2073,12 @@ export default {
         }
 
         // 3. flash 判定
-        const { verdict, category, timedOut, failed, stage } = await judgeWithFlash(toolName, mode, justification, judgeArgs)
+        const { verdict, category, timedOut, failed } = await judgeWithFlash(toolName, mode, justification, judgeArgs)
 
         if (verdict === 'safe') {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'flash-safe')
-          audit(`ALLOW   ${toolName} mode=${mode || 'none'} (flash-safe${timedOut ? '，重试后' : ''}${stage === 'fast' ? ',fast' : ''})`)
+          audit(`ALLOW   ${toolName} mode=${mode || 'none'} (flash-safe${timedOut ? '，重试后' : ''})`)
           const ev = recordAutoAllow(sessionId, toolName, mode, reason, justification, 'flash-safe', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
-          recordSelfObservation(sessionId, toolName, mode, justification, ev && ev.id)
           return 'allowed-once'
         }
 
@@ -2753,7 +2090,7 @@ export default {
           return forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'flash-failed')
         }
 
-        // 4b. 硬风险类别（deletion/credential/remote/system/bulk）→ 直接转人工（必须人工确认，不计数不学习）
+        // 4b. 硬风险类别（deletion/credential/remote/system/bulk）→ 直接转人工（必须人工确认）
         const hard = config.hardCategories || DEFAULT_HARD_CATEGORIES
         if (hard.includes(cat)) {
           audit(`HARD    ${toolName} mode=${mode || 'none'} category=${cat} → 人工 | ${reason.slice(0, 120)}`)
@@ -2772,172 +2109,38 @@ export default {
           return forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'deny-rule')
         }
 
-        // 4d-2. bash 有真实入参但无法识别为安全命令意图 → 不进入计数/学习。
-        // 否则 `npm publish` 会以泛词 fingerprint 被学成自动放行；这里只影响“学习”，不影响用户显式规则。
+        // 4d-2. bash 有真实入参但无法识别为安全命令意图 → 直接人工，不自动放行。
+        // 否则 `npm publish` 会以泛词 fingerprint 被误判为可复用操作；用户显式规则不受影响。
         if (toolName === 'bash' && callInfo && !commandCtx) {
           audit(`UNVERIFIED-BASH ${mode || 'none'} → 人工（命令意图不可复用）| ${reason.slice(0, 120)}`)
           return forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'command-unverified')
         }
 
-        // 4e. 沉淀规则（带 category 的学习规则，用户批准过）→ 直接放行，不再计数
-        const key = learnKey(toolName, mode, cat, commandCtx)
+        // 4e. 历史沉淀规则（0.8 及更早版本生成的带 category 规则）→ 直接放行
         const learnedRule = matchRule(config.allowRules, toolName, mode, cat, justification, commandCtx)
         if (learnedRule) {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, cat, 'learned')
           touchRuleHit(learnedRule)
           audit(`ALLOW   ${toolName} mode=${mode || 'none'} (rule: ${learnedRule.description || '沉淀规则'}${learnedRule.contains ? ',contains=' + learnedRule.contains : ''},hit=${learnedRule.hitCount || 0})`)
-          delete learning.stats[key]
-          saveJson(LEARNING_PATH, learning)
           recordAutoAllow(sessionId, toolName, mode, reason, justification, 'learned', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
           return 'allowed-once'
         }
 
-        // 4f. 中立类别（neutral）：人工确认学习制——确认满 N 次后，第 N+1 次起自动放行并沉淀
-        //     （同一 key 被用户确认 N 次后视为可信，后续自动放行并写入沉淀规则）
-        const threshold = config.riskyThreshold || 3
-        const confirmed = learning.stats[key] || 0
-
-        // 4f-1. 语义近似复用（opt-in）：只要有过至少一次人工批准，就用 Flash 对“同类操作”做 SAME/DIFFERENT 验证。
-        // 只作用于 neutral；SAME 直接放行，但不沉淀规则、不改变计数/样本，避免一次批准被永久放大。
-        if (config.semanticReuse === true && confirmed >= 1 && confirmed < threshold) {
-          const samples = learning.history[key] || []
-          if (samples.length > 0) {
-            const sim = await verifySimilarityWithRetry(toolName, mode, justification, samples, judgeArgs, commandCtx)
-            if (sim.verdict === 'same') {
-              if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, cat, 'semantic')
-              audit(`SEMANTIC ${toolName} mode=${mode || 'none'} category=${cat} 一次批准后语义判同类 → 放行 | ${reason.slice(0, 100)}`)
-              recordAutoAllow(sessionId, toolName, mode, reason, justification, 'flash-same', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, path: 'semantic', commandPattern })
-              return 'allowed-once'
-            }
-            audit(`SIMDIFF ${toolName} mode=${mode || 'none'} category=${cat} 语义复用判不同类 → 人工 | ${reason.slice(0, 120)}`)
-          }
-        }
-
-        if (confirmed >= threshold) {
-          const fingerprint = commandPattern || extractOperationFingerprint(justification)
-          const samples = learning.history[key] || []
-          const fpHit = Boolean(fingerprint) && samples.some((s) => (s.commandPattern || s.fp) === fingerprint)
-
-          if (fpHit) {
-            if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, cat, 'fpHit')
-            // ① 指纹确定性命中（用户确认过该操作）→ 自动放行 + 沉淀规则
-            if (learning.enabled) {
-              const rule = buildRule(toolName, mode, cat, fingerprint, commandCtx, `自动沉淀：${cat === 'neutral' ? '中立' : CATEGORY_LABELS[cat] || cat} 人工确认后自动放行`, 'learned')
-              if (!hasRule(config.allowRules, rule)) {
-                config.allowRules.push(rule)
-                saveJson(ALLOWLIST_PATH, config)
-                audit(`LEARN   ${key} 已沉淀白名单 ${JSON.stringify(rule)}`)
-              }
-            }
-            audit(`ALLOW   ${toolName} mode=${mode || 'none'} (neutral-learned=${confirmed + 1}/${threshold}) | ${reason.slice(0, 100)}`)
-            delete learning.stats[key]
-            delete learning.history[key]
-            saveJson(LEARNING_PATH, learning)
-            recordAutoAllow(sessionId, toolName, mode, reason, justification, 'fpHit', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
-            return 'allowed-once'
-          }
-
-          if (samples.length > 0) {
-            // 指纹未命中 → flash 第三方同类验证：把本次操作背景 + 用户确认样本给 flash，
-            // 语义判断是否属于已确认的同类操作（不依赖关键词）
-            const sim = await verifySimilarityWithRetry(toolName, mode, justification, samples, judgeArgs, commandCtx)
-            if (sim.verdict === 'same') {
-              if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, cat, 'flash-same')
-              // 判同类 → 自动放行；有指纹则沉淀规则（无指纹不沉淀，保留样本供后续验证）
-              if (learning.enabled && fingerprint) {
-                const rule = buildRule(toolName, mode, cat, fingerprint, commandCtx, `自动沉淀：${cat === 'neutral' ? '中立' : CATEGORY_LABELS[cat] || cat} flash 同类验证`, 'learned')
-                if (!hasRule(config.allowRules, rule)) {
-                  config.allowRules.push(rule)
-                  saveJson(ALLOWLIST_PATH, config)
-                  audit(`LEARN   ${key} flash 判同类，已沉淀白名单 ${JSON.stringify(rule)}`)
-                }
-                delete learning.stats[key]
-                delete learning.history[key]
-                saveJson(LEARNING_PATH, learning)
-              } else {
-                // 无指纹：不沉淀，保留样本与阈值位（下次同操作仍靠 flash 验证放行）
-                audit(`SAME    ${toolName} mode=${mode || 'none'} category=${cat} flash 判同类（无指纹，未沉淀）| ${reason.slice(0, 100)}`)
-              }
-              audit(`ALLOW   ${toolName} mode=${mode || 'none'} (flash-same) | ${reason.slice(0, 100)}`)
-              recordAutoAllow(sessionId, toolName, mode, reason, justification, 'flash-same', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
-              return 'allowed-once'
-            }
-            // 判 DIFFERENT / 验证失败 → 落人工确认
-            audit(`SIMDIFF ${toolName} mode=${mode || 'none'} category=${cat} flash 判不同类 → 人工 | ${reason.slice(0, 120)}`)
-          }
-
-          // 指纹未命中（且无样本可验证 / 判不同类）：转人工确认
-          audit(`RISKY   ${toolName} mode=${mode || 'none'} category=${cat} confirm=${confirmed + 1}/${threshold}（操作未确认过）→ 人工 outcome=? | ${reason.slice(0, 120)}`)
-          recordApprovalEvent(sessionId, toolName, mode, reason, justification, 'manual-pending', { kind: 'manual-pending', category: cat, path: 'neutral-confirm', args: judgeArgs, cwd: sessionCwd, commandPattern })
-          const outcome = await next()
-          recordOutcome(sessionId, toolName, mode, reason, justification, cat, outcome, sessionCwd)
-          audit(`OUTCOME ${key} outcome=${outcome} | ${reason.slice(0, 80)}`)
-          if (outcome === 'allowed-once' && learning.enabled) {
-            // 批准 → 记录本次操作样本（背景+指纹）；计数保持阈值位
-            recordSample(key, justification, commandCtx, judgeArgs)
-            saveJson(LEARNING_PATH, learning)
-            recordApprovalEvent(sessionId, toolName, mode, reason, justification, 'manual-approved', { kind: 'manual-approved', learningCount: confirmed, threshold, category: cat, path: 'neutral-confirm', args: judgeArgs, cwd: sessionCwd, commandPattern })
-          } else if (outcome === 'rejected') {
-            // 拒绝 → 永久人工（带指纹；提取不到则拦全部同类，拒绝从严）
-            const rule = buildRule(toolName, mode, cat, fingerprint, commandCtx, '', 'user')
-            if (!hasRule(config.denyRules, rule)) {
-              config.denyRules.push(rule)
-              saveJson(ALLOWLIST_PATH, config)
-              audit(`LEARN   ${key} 被人工拒绝，已升级永久人工 ${JSON.stringify(rule)}`)
-            }
-            delete learning.stats[key]
-            delete learning.history[key]
-            saveJson(LEARNING_PATH, learning)
-            recordApprovalEvent(sessionId, toolName, mode, reason, justification, 'manual-rejected', { kind: 'manual-rejected', category: cat, path: 'neutral-reject', args: judgeArgs, cwd: sessionCwd, commandPattern })
-          }
-          const fpMemoryA = fingerprint || extractOperationFingerprint(justification)
-          if (outcome === 'allowed-once') {
-            const promoA = rememberApproved(sessionId, toolName, mode, fpMemoryA, cat, justification, commandCtx)
-            if (promoA && promoA.promoted) audit(`PROMOTE ${memoryKey(toolName, mode, fpMemoryA)} 跨会话 ${promoA.sessions} 次确认`)
-            recordSignatureApproval(sessionId, toolName, mode, justification)
-          } else if (outcome === 'rejected') {
-            demoteLearned(toolName, mode, fpMemoryA, 'reject', justification, commandCtx)
-          }
-          return outcome
-        }
-
-        // 前 N 次 → 人工确认
-        audit(`RISKY   ${toolName} mode=${mode || 'none'} category=${cat} confirm=${confirmed + 1}/${threshold} → 人工 outcome=? | ${reason.slice(0, 120)}`)
-        recordApprovalEvent(sessionId, toolName, mode, reason, justification, 'manual-pending', { kind: 'manual-pending', category: cat, path: 'neutral-confirm', args: judgeArgs, cwd: sessionCwd, commandPattern })
-        const outcome = await next()
-        recordOutcome(sessionId, toolName, mode, reason, justification, cat, outcome, sessionCwd)
-        audit(`OUTCOME ${key} outcome=${outcome} | ${reason.slice(0, 80)}`)
-
-        if (outcome === 'allowed-once' && learning.enabled) {
-          // 批准 → 确认计数 +1，并记录本次操作样本（未达阈值，下次同类仍人工确认）
-          learning.stats[key] = confirmed + 1
-          recordSample(key, justification, commandCtx, judgeArgs)
-          saveJson(LEARNING_PATH, learning)
-          recordApprovalEvent(sessionId, toolName, mode, reason, justification, 'manual-approved', { kind: 'manual-approved', learningCount: confirmed + 1, threshold, category: cat, path: 'neutral-confirm', args: judgeArgs, cwd: sessionCwd, commandPattern })
-        } else if (outcome === 'rejected') {
-          // 拒绝 → 升级为永久人工规则（带操作指纹；提取不到则拦全部同类，拒绝从严）
-          const fingerprintB = commandPattern || extractOperationFingerprint(justification)
-          const rule = buildRule(toolName, mode, cat, fingerprintB, commandCtx, '', 'user')
+        // 4f. 中立类别（neutral）：Flash 判不出 SAFE 与硬风险 → 人工裁决。
+        //     被拒绝的同类操作升级为永久人工规则（denyRules），下次走 4d 不再重复询问。
+        const fingerprint = commandPattern || extractOperationFingerprint(justification)
+        audit(`MANUAL  ${toolName} mode=${mode || 'none'} category=${cat} → 人工 | ${reason.slice(0, 120)}`)
+        const outcome = await forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'neutral-confirm')
+        if (outcome === 'rejected') {
+          const rule = buildRule(toolName, mode, cat, fingerprint, commandCtx, '', 'user')
           if (!hasRule(config.denyRules, rule)) {
             config.denyRules.push(rule)
             saveJson(ALLOWLIST_PATH, config)
-            audit(`LEARN   ${key} 被人工拒绝，已升级永久人工 ${JSON.stringify(rule)}`)
+            audit(`DENYRULE ${toolName} mode=${mode || 'none'} 被人工拒绝，已升级永久人工 ${JSON.stringify(rule)}`)
           }
-          delete learning.stats[key]
-          delete learning.history[key]
-          saveJson(LEARNING_PATH, learning)
-          recordApprovalEvent(sessionId, toolName, mode, reason, justification, 'manual-rejected', { kind: 'manual-rejected', category: cat, path: 'neutral-reject', args: judgeArgs, cwd: sessionCwd, commandPattern })
         }
-        const fpMemoryB = commandPattern || extractOperationFingerprint(justification)
-        if (outcome === 'allowed-once') {
-          const promoB = rememberApproved(sessionId, toolName, mode, fpMemoryB, cat, justification, commandCtx)
-          if (promoB && promoB.promoted) audit(`PROMOTE ${memoryKey(toolName, mode, fpMemoryB)} 跨会话 ${promoB.sessions} 次确认`)
-          recordSignatureApproval(sessionId, toolName, mode, justification)
-        } else if (outcome === 'rejected') {
-          demoteLearned(toolName, mode, fpMemoryB, 'reject', justification, commandCtx)
-        }
-        // cancelled/unavailable：不计数（用户未表态，下次仍人工确认）
         return outcome
+
       } catch (error) {
         console.error(`[${NAME}] 判断过程出错，回退人工`, error)
         return next()
@@ -2947,9 +2150,9 @@ export default {
     try {
       const w = scanOverbroadRules()
       const n = (w.allowRules || []).length + (w.trustRoots || []).length
-      if (n > 0) audit(`SCAN ${n} 条可能过宽的规则/信任目录（见设置页 ⑦ 规则库）`)
+      if (n > 0) audit(`SCAN ${n} 条可能过宽的规则/信任目录（见设置页 ⑤ 规则库）`)
     } catch (error) { /* 扫描失败不影响挂载 */ }
 
-    console.log(`[${NAME}] v3 已挂载：DENY→白名单→denyRules→flash(SAFE/硬类别/中立计数${config.riskyThreshold})→裁决学习（配置: ${ALLOWLIST_PATH}）`)
+    console.log(`[${NAME}] v3 已挂载：DENY→白名单→denyRules→flash(SAFE/硬类别/中立)→人工裁决（配置: ${ALLOWLIST_PATH}）`)
   },
 }
