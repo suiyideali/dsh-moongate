@@ -39,7 +39,7 @@ for (const service of ['llm', 'approval', 'permissionPresets', 'agentDefaultMode
 const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 assert.ok(client.includes("id: 'dsh-moongate'"), 'client module id matches package name')
 assert.ok(client.includes('function T(zh, en)'), 'client has i18n helper')
-for (const marker of ['记住这次操作', '取消记住', '⑥ 规则库', '学习与沉淀', '拒绝计数', '参数：', '自学习', 'Shadow 候选', '止损观察', '行内编辑', '按项目 / 目录', 'Approval audit', '只读命令', '项目信任', '知道了，开始使用', '自学习已开启', '以后项目内', 'ag-set-collapsed', '界面语言', 'Follow system']) {
+for (const marker of ['记住这次操作', '取消记住', '⑤ 规则库', '拒绝计数', '参数：', '自动沉淀', 'Shadow 候选', '行内编辑', '按项目 / 目录', 'Approval audit', '只读命令', '项目信任', '知道了', '默认策略已生效', '以后项目内', 'ag-set-collapsed', '界面语言', 'Follow system']) {
   assert.ok(client.includes(marker), `client bundle contains ${marker}`)
 }
 assert.ok(client.includes("className: 'ag-set', onClick: toggleSettingCard"), 'settings root wires collapse handler')
@@ -124,9 +124,9 @@ assert.equal(setupAgain.json.status, 'already', 'setup is idempotent')
 
 const initialRules = await callApi('/api/auto-approve/rules', 'GET')
 assert.equal(initialRules.status, 200, 'rules endpoint during onboarding test')
-assert.equal(initialRules.json.config.selfLearn, true, 'self-learning defaults on for a fresh config')
-assert.equal(initialRules.json.config.selfLearnThreshold, 3, 'default self-learning threshold')
-assert.equal(initialRules.json.config.selfLearnSessions, 1, 'default self-learning sessions')
+assert.equal(initialRules.json.config.shadow, true, 'shadow fixture honored')
+assert.equal(initialRules.json.config.selfLearn, undefined, 'self-learning config removed')
+assert.equal(initialRules.json.graduation, undefined, 'graduation view removed')
 const onboard = await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'onboarded', value: true })
 assert.equal(onboard.status, 200, 'onboarding dismissal accepted')
 assert.equal((await callApi('/api/auto-approve/rules', 'GET')).json.config.onboarded, true, 'onboarding dismissal persists')
@@ -158,9 +158,7 @@ assert.equal(candidate.cwd, cwd, 'candidate records cwd')
 assert.equal(events.filter((ev) => ev.kind === 'auto').length, 0, 'shadow writes no auto event')
 const afterShadow = JSON.parse(readFileSync(allowlistPath, 'utf8'))
 assert.equal(afterShadow.allowRules[0].hitCount || 0, 0, 'shadow does not touch rule hit count')
-const learningPath = join(dataDir, 'learning.json')
 const snapsDir = join(dataDir, 'snapshots')
-assert.ok(!existsSync(learningPath), 'shadow writes no learning file')
 assert.ok(!existsSync(snapsDir) || readdirSync(snapsDir).length === 0, 'shadow writes no snapshots')
 
 writeFileSync(allowlistPath, JSON.stringify(Object.assign({}, afterShadow, { shadow: false })), 'utf8')
@@ -180,7 +178,6 @@ const readEvents = () => readFileSync(eventsPath, 'utf8').trim().split('\n').fil
 const requestFor = (sid) => ({ ...request, agent: { session: { id: sid, cwd } } })
 const autoBeforeFlash = readEvents().filter((ev) => ev.kind === 'auto').length
 writeFileSync(allowlistPath, JSON.stringify({ version: 3, shadow: true, allowRules: [] }), 'utf8')
-await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'selfLearn', value: true })
 flashReply = 'SAFE'
 nextCalls = 0
 const flashOut = await approval(requestFor('shadow-flash-test'), nextAllowed)
@@ -210,64 +207,6 @@ assert.equal(learnedCandidate.cwd, cwd, 'learned candidate records cwd')
 assert.equal(learnedEvents.filter((ev) => ev.kind === 'auto').length, autoBeforeFlash, 'learned shadow writes no auto event')
 assert.equal(JSON.parse(readFileSync(allowlistPath, 'utf8')).allowRules[0].hitCount || 0, 0, 'learned shadow does not touch hit count')
 
-// 语义近似复用：一次人工批准后，同类操作由 Flash SAME 放行；DIFFERENT 仍转人工；不沉淀规则。
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3,
-  semanticReuse: true,
-  riskyThreshold: 3,
-  allowRules: []
-}), 'utf8')
-const semanticRequest = (sid, file) => ({
-  ...request,
-  agent: { session: { id: sid, cwd } },
-  reason: 'escalate sandbox to workspace-write: write ' + join(cwd, file),
-})
-flashQueue = ['RISKY:neutral', 'RISKY:neutral', 'SAME', 'RISKY:neutral', 'DIFFERENT']
-nextCalls = 0
-const firstOut = await approval(semanticRequest('semantic-1', 'alpha.txt'), nextAllowed)
-assert.equal(firstOut, 'allowed-once')
-assert.equal(nextCalls, 1, 'first neutral request asks the human once')
-const learningAfterFirst = JSON.parse(readFileSync(learningPath, 'utf8'))
-const neutralKey = 'write|workspace-write|neutral'
-assert.equal(learningAfterFirst.stats[neutralKey], 1, 'first approval records one neutral sample')
-assert.equal((learningAfterFirst.history[neutralKey] || []).length, 1, 'one sample is stored')
-
-nextCalls = 0
-const secondOut = await approval(semanticRequest('semantic-2', 'beta.txt'), nextAllowed)
-assert.equal(secondOut, 'allowed-once')
-assert.equal(nextCalls, 0, 'semantic SAME auto-allows without human')
-const semanticEvents = readEvents()
-const semanticAuto = semanticEvents.filter((ev) => ev.kind === 'auto' && ev.path === 'semantic').pop()
-assert.ok(semanticAuto, 'semantic auto event recorded')
-assert.equal(semanticAuto.verdict, 'flash-same')
-assert.equal(JSON.parse(readFileSync(allowlistPath, 'utf8')).allowRules.length, 0, 'semantic reuse does not sediment a rule')
-assert.equal(JSON.parse(readFileSync(learningPath, 'utf8')).stats[neutralKey], 1, 'semantic reuse keeps the one-sample count')
-
-nextCalls = 0
-const thirdOut = await approval(semanticRequest('semantic-3', 'gamma.txt'), nextAllowed)
-assert.equal(thirdOut, 'allowed-once')
-assert.equal(nextCalls, 1, 'semantic DIFFERENT falls back to human')
-
-// Shadow 下的语义复用：只记录 wouldPath=semantic 候选，仍转人工。
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3,
-  semanticReuse: true,
-  shadow: true,
-  riskyThreshold: 3,
-  allowRules: []
-}), 'utf8')
-flashQueue = ['RISKY:neutral', 'SAME']
-nextCalls = 0
-const semanticShadowOut = await approval(semanticRequest('semantic-shadow', 'delta.txt'), nextAllowed)
-assert.equal(semanticShadowOut, 'allowed-once')
-assert.equal(nextCalls, 1, 'semantic shadow still asks the human')
-const semanticShadowEvents = readEvents()
-const semanticShadowCandidate = semanticShadowEvents.filter((ev) => ev.kind === 'shadow-candidate' && ev.wouldPath === 'semantic').pop()
-assert.ok(semanticShadowCandidate, 'semantic shadow candidate recorded')
-assert.equal(semanticShadowCandidate.cwd, cwd)
-
-// 命令意图学习：npm test 与 npm publish 共享 tool/mode/category，但真实参数不同。
-// 只有安全命令（npm test）进入命令 key；npm publish 不应复用它的学习结果。
 const sessionEvent = handlers.get('session/event')
 assert.equal(typeof sessionEvent, 'function', 'session/event handler registered')
 const bashRequest = (sid, callId, command) => ({
@@ -545,72 +484,89 @@ writeFileSync(allowlistPath, JSON.stringify({
   sessionMemory: false,
   allowRules: []
 }), 'utf8')
+// 中立类别：Flash 判不出 SAFE/硬风险时转人工；批准不沉淀规则，拒绝升级为永久人工规则。
+writeFileSync(allowlistPath, JSON.stringify({ version: 3, shadow: false, allowRules: [], denyRules: [] }), 'utf8')
 flashReply = 'RISKY:neutral'
+flashQueue = []
+const neutralReq = (sid, file) => ({
+  agent: { session: { id: sid, cwd } },
+  toolName: 'write',
+  callId: 'call-' + sid,
+  reason: 'escalate sandbox to workspace-write: write ' + join(cwd, file),
+})
 nextCalls = 0
-feedToolCall('command-test', 'call-test-1', 'npm test')
-const testFirst = await approval(bashRequest('command-test', 'call-test-1', 'npm test'), nextAllowed)
-assert.equal(testFirst, 'allowed-once')
-assert.equal(nextCalls, 1, 'first safe command asks once')
-const commandLearning = JSON.parse(readFileSync(learningPath, 'utf8'))
-const commandKey = 'bash|workspace-write|neutral|cmd=npm test|cwd=' + cwd
-assert.equal(commandLearning.stats[commandKey], 1, 'safe command gets its own learning key')
+const neutralOut = await approval(neutralReq('neutral-allow', 'neutral-a.txt'), nextAllowed)
+assert.equal(neutralOut, 'allowed-once')
+assert.equal(nextCalls, 1, 'neutral operation asks the human')
+assert.equal(JSON.parse(readFileSync(allowlistPath, 'utf8')).allowRules.length, 0, 'approval does not sediment a rule')
+assert.ok(!existsSync(join(dataDir, 'learning.json')), 'no learning file is written')
 
 nextCalls = 0
-feedToolCall('command-test', 'call-test-2', 'npm publish')
-const publishOut = await approval(bashRequest('command-test', 'call-test-2', 'npm publish'), nextAllowed)
-assert.equal(publishOut, 'allowed-once')
-assert.equal(nextCalls, 1, 'npm publish does not reuse npm test approval')
-assert.equal(JSON.parse(readFileSync(learningPath, 'utf8')).stats['bash|workspace-write|neutral'], undefined, 'unverified bash is not counted')
-assert.ok(readEvents().filter((ev) => ev.path === 'command-unverified').length >= 1, 'unverified bash uses its own path')
+const rejectedOut = await approval(neutralReq('neutral-reject', 'neutral-b.txt'), async () => { nextCalls += 1; return 'rejected' })
+assert.equal(rejectedOut, 'rejected')
+assert.equal(nextCalls, 1, 'rejection comes from the human')
+const afterReject = JSON.parse(readFileSync(allowlistPath, 'utf8'))
+assert.equal(afterReject.denyRules.length, 1, 'rejection upgrades to a permanent manual rule')
+assert.equal(afterReject.denyRules[0].tool, 'write', 'deny rule keeps the tool')
+assert.match(readFileSync(join(dataDir, 'audit.log'), 'utf8'), /DENYRULE write mode=workspace-write 被人工拒绝/, 'rejection audited as DENYRULE')
 
-nextCalls = 0
-feedToolCall('command-test', 'call-test-2b', 'npm publish')
-const publishAgain = await approval(bashRequest('command-test', 'call-test-2b', 'npm publish'), nextAllowed)
-assert.equal(publishAgain, 'allowed-once')
-assert.equal(nextCalls, 1, 'unverified bash still asks every time')
-assert.equal(readEvents().filter((ev) => ev.kind === 'auto' && ev.justification === 'npm publish').length, 0, 'unverified bash never auto-allows')
-
-nextCalls = 0
-feedToolCall('command-test', 'call-test-3', 'npm test')
-const testSecond = await approval(bashRequest('command-test', 'call-test-3', 'npm test'), nextAllowed)
-assert.equal(testSecond, 'allowed-once')
-assert.equal(nextCalls, 0, 'same safe command auto-allows after confirmation')
-const commandEvents = readEvents()
-const commandAuto = commandEvents.filter((ev) => ev.kind === 'auto' && ev.commandPattern === 'npm test').pop()
-assert.ok(commandAuto, 'auto event records commandPattern')
-const commandRule = JSON.parse(readFileSync(allowlistPath, 'utf8')).allowRules.find((rule) => rule.commandPattern === 'npm test')
-assert.ok(commandRule, 'learned rule stores commandPattern')
-assert.equal(commandRule.cwdPrefix, cwd, 'learned rule scopes command to cwd')
-
-// P1 语义复用：只比较真实参数，且 bash 必须同一 program。
-const semanticCwd = join(process.env.DSH_HOME, 'semantic-project')
+// 旧规则兼容：0.8 及更早版本沉淀的带 category / signature 的 allowRules 仍自动放行，升级不删规则。
+// 1) 带 category 的历史沉淀规则走「历史沉淀规则」分支（4e）。
+const legacyNeutralPath = join(cwd, 'legacy-neutral.txt')
 writeFileSync(allowlistPath, JSON.stringify({
   version: 3,
-  riskyThreshold: 2,
-  semanticReuse: true,
   shadow: false,
-  sessionMemory: false,
-  allowRules: []
+  allowRules: [{ tool: 'write', mode: 'workspace-write', category: 'neutral', contains: 'legacy-neutral', description: '旧版沉淀规则' }],
+  denyRules: []
 }), 'utf8')
-flashQueue = ['RISKY:neutral']
+flashReply = 'RISKY:neutral'
 nextCalls = 0
-feedToolCall('semantic-args', 'call-semantic-1', 'npm test')
-const semanticFirst = await approval({ ...bashRequest('semantic-args', 'call-semantic-1', 'npm test'), agent: { session: { id: 'semantic-args', cwd: semanticCwd } } }, nextAllowed)
-assert.equal(semanticFirst, 'allowed-once')
-assert.equal(nextCalls, 1, 'semantic P1 first command asks')
-const semanticKey = 'bash|workspace-write|neutral|cmd=npm test|cwd=' + semanticCwd
-const semanticSample = JSON.parse(readFileSync(learningPath, 'utf8')).history[semanticKey][0]
-assert.match(semanticSample.args, /npm test/, 'sample stores real command args')
+feedToolCallTool('legacy-category', 'call-legacy-category', 'write', { path: legacyNeutralPath, content: 'x' })
+const legacyCategoryOut = await approval({
+  agent: { session: { id: 'legacy-category', cwd } },
+  toolName: 'write', callId: 'call-legacy-category',
+  reason: 'escalate sandbox to workspace-write: write ' + legacyNeutralPath,
+}, nextAllowed)
+assert.equal(legacyCategoryOut, 'allowed-once')
+assert.equal(nextCalls, 0, 'legacy category rule auto-allows without human')
+const legacyCategoryEvent = readEvents().filter((ev) => ev.kind === 'auto' && ev.verdict === 'learned').pop()
+assert.ok(legacyCategoryEvent, 'legacy category rule records the learned path')
 
-flashQueue = ['RISKY:neutral', 'SAME']
+// 2) 带 signature 的历史规则（自学习/毕业）走白名单层自动放行。
+const legacySigPath = join(cwd, 'legacy-signature.txt')
+const legacySignature = 'write|workspace-write|' + cwd + '/*.txt'
+writeFileSync(allowlistPath, JSON.stringify({
+  version: 3,
+  shadow: false,
+  allowRules: [{ tool: 'write', mode: 'workspace-write', signature: legacySignature, source: 'self-learned', description: '自学习：Flash 连续 SAFE 3 次（1 个会话）' }],
+  denyRules: []
+}), 'utf8')
+flashReply = 'RISKY:neutral'
 nextCalls = 0
-feedToolCall('semantic-args', 'call-semantic-2', 'npm test')
-const semanticSecond = await approval({ ...bashRequest('semantic-args', 'call-semantic-2', 'npm test'), agent: { session: { id: 'semantic-args', cwd: semanticCwd } } }, nextAllowed)
-assert.equal(semanticSecond, 'allowed-once')
-assert.equal(nextCalls, 0, 'semantic P1 same program auto-allows')
-assert.match(lastPrompt, /真实参数/, 'similarity prompt includes real args')
-assert.match(lastPrompt, /本次命令 program: npm/, 'similarity prompt constrains program')
-assert.match(lastPrompt, /npm test/, 'similarity prompt includes command')
+feedToolCallTool('legacy-signature', 'call-legacy-signature', 'write', { path: legacySigPath, content: 'x' })
+const legacySignatureOut = await approval({
+  agent: { session: { id: 'legacy-signature', cwd } },
+  toolName: 'write', callId: 'call-legacy-signature',
+  reason: 'escalate sandbox to workspace-write: write ' + legacySigPath,
+}, nextAllowed)
+assert.equal(legacySignatureOut, 'allowed-once')
+assert.equal(nextCalls, 0, 'legacy signature rule auto-allows without human')
+const legacySignatureEvent = readEvents().filter((ev) => ev.kind === 'auto' && ev.verdict === 'rule').pop()
+assert.ok(legacySignatureEvent, 'legacy signature rule records the rule path')
+assert.equal(legacySignatureEvent.tool, 'write', 'legacy signature rule keeps the tool')
+assert.equal(legacySignatureEvent.category, undefined, 'legacy signature rule has no category')
+
+// Flash SAFE 且非 Shadow：无规则命中时直接自动放行，不询问人工。
+writeFileSync(allowlistPath, JSON.stringify({ version: 3, shadow: false, allowRules: [] }), 'utf8')
+flashReply = 'SAFE'
+flashQueue = []
+nextCalls = 0
+const safeOut = await approval(neutralReq('flash-safe-1', 'safe-a.txt'), nextAllowed)
+assert.equal(safeOut, 'allowed-once')
+assert.equal(nextCalls, 0, 'flash SAFE auto-allows without human')
+const safeEvent = readEvents().filter((ev) => ev.kind === 'auto' && ev.verdict === 'flash-safe').pop()
+assert.ok(safeEvent, 'flash-safe auto event recorded')
+assert.equal(safeEvent.cwd, cwd, 'flash-safe event records cwd')
 
 // 行内编辑需要一个已有规则作为编辑对象。
 writeFileSync(allowlistPath, JSON.stringify({
@@ -659,91 +615,6 @@ assert.ok(project.shadow >= 1, 'project stats counts shadow candidates')
 const unknown = projectStats.json.projects.find((p) => !p.path)
 assert.ok(unknown && unknown.name === '未知目录', 'project stats groups missing cwd as unknown')
 
-// 执行止损调试日志（v0.8.0）：只写 audit.log 的 GUARD 行，不写 events.jsonl、不改变审批结果。
-const auditLogPath = join(dataDir, 'audit.log')
-const readAudit = () => { try { return readFileSync(auditLogPath, 'utf8') } catch { return '' } }
-const guardAuditBefore = readAudit()
-const guardSeg = () => readAudit().slice(guardAuditBefore.length)
-flashReply = 'RISKY:neutral'
-flashQueue = []
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3,
-  guard: true,
-  shadow: false,
-  allowRules: []
-}), 'utf8')
-nextCalls = 0
-feedToolCall('guard-test', 'call-guard-1', 'git status')
-const guardFirst = await approval(bashRequest('guard-test', 'call-guard-1', 'git status'), nextAllowed)
-assert.equal(guardFirst, 'allowed-once')
-assert.equal(nextCalls, 0, 'guard logging does not change read-only approval')
-nextCalls = 0
-feedToolCall('guard-test', 'call-guard-2', 'git status')
-const guardSecond = await approval(bashRequest('guard-test', 'call-guard-2', 'git status'), nextAllowed)
-assert.equal(guardSecond, 'allowed-once')
-assert.equal(nextCalls, 0, 'guard logging keeps read-only behavior')
-const guardLines = guardSeg().split('\n').filter((line) => line.includes('GUARD   '))
-assert.equal(guardLines.length, 2, 'one GUARD audit line per approval request')
-assert.match(guardLines[0], /repeat=1 total=1 files=0/, 'first guard line records repeat/total/files')
-assert.match(guardLines[1], /repeat=2 total=2 files=0/, 'second identical candidate increments repeat')
-assert.match(guardLines[0], / sig=.+$/, 'guard line carries the operation signature so repeat is traceable')
-assert.equal(readEvents().filter((ev) => ev.kind === 'guard-candidate').length, 0, 'guard writes no events.jsonl record')
-// 文件预算：只统计项目内路径，/tmp 等临时目录不计入。
-const guardProjectCwd = join(cwd, 'guard-project')
-mkdirSync(guardProjectCwd, { recursive: true })
-const snapshotsPath = join(dataDir, 'snapshots')
-const snapshotsBefore = existsSync(snapshotsPath) ? readdirSync(snapshotsPath).length : 0
-feedToolCallTool('guard-paths', 'call-guard-paths', 'write', { files: [join(guardProjectCwd, 'a.js'), '/tmp/scratch.txt'] })
-nextCalls = 0
-const guardPathOut = await approval({
-  agent: { session: { id: 'guard-paths', cwd: guardProjectCwd } },
-  toolName: 'write',
-  callId: 'call-guard-paths',
-  reason: 'escalate sandbox to workspace-write: write project files',
-}, nextAllowed)
-assert.equal(guardPathOut, 'allowed-once')
-assert.equal(nextCalls, 1, 'guard does not change write approval')
-const guardWriteLines = guardSeg().split('\n').filter((line) => line.includes('GUARD   write'))
-assert.equal(guardWriteLines.length, 1, 'guard records write request in audit.log')
-assert.match(guardWriteLines[0], /mode=workspace-write repeat=1 total=1 files=1/, 'guard counts project file and excludes scratch paths')
-const snapshotsAfter = existsSync(snapshotsPath) ? readdirSync(snapshotsPath).length : 0
-assert.equal(snapshotsAfter, snapshotsBefore, 'guard logging does not create snapshots')
-// 同一文件再次修改：签名不变，repeat 递增（文件内容变化不应拆散签名）。
-feedToolCallTool('guard-paths', 'call-guard-paths-2', 'write', { files: [join(guardProjectCwd, 'a.js')], content: 'different content' })
-nextCalls = 0
-await approval({
-  agent: { session: { id: 'guard-paths', cwd: guardProjectCwd } },
-  toolName: 'write',
-  callId: 'call-guard-paths-2',
-  reason: 'escalate sandbox to workspace-write: write project files',
-}, nextAllowed)
-const guardWriteLines2 = guardSeg().split('\n').filter((line) => line.includes('GUARD   write'))
-assert.equal(guardWriteLines2.length, 2, 'second file request logged')
-assert.match(guardWriteLines2[1], /repeat=2 .*files=1/, 'same file signature increments repeat')
-const guardSigOf = (line) => (line.match(/ sig=(.*)$/) || [])[1]
-assert.ok(guardSigOf(guardWriteLines2[0]), 'write guard line carries a signature')
-assert.equal(guardSigOf(guardWriteLines2[0]), guardSigOf(guardWriteLines2[1]), 'same file keeps one signature across content changes')
-// 兼容性：历史 guard-candidate 事件仍被 project-stats 忽略（不改变统计口径）。
-appendFileSync(eventsPath, JSON.stringify({
-  id: 9100, ts: Date.now(), sessionId: 'guard-legacy', tool: 'write', mode: 'workspace-write',
-  kind: 'guard-candidate', path: 'guard-observe', cwd: guardProjectCwd,
-  guard: { signature: 'write|a.js', repeat: 1, sessionTotal: 1, files: 1, paths: [join(guardProjectCwd, 'a.js')] }
-}) + '\n')
-const statsWithGuard = await callApi('/api/auto-approve/project-stats', 'GET')
-const guardProject = statsWithGuard.json.projects.find((p) => p.path === guardProjectCwd)
-assert.ok(guardProject, 'project stats includes the guard project decision')
-assert.equal(guardProject.total, 2, 'project stats ignores legacy guard observation events')
-const guardCfg = await callApi('/api/auto-approve/rules', 'GET')
-assert.equal(guardCfg.json.config.guard, true, 'guard config exposed')
-const guardOff = await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'guard', value: false })
-assert.equal(guardOff.status, 200, 'guard toggle accepted')
-const guardOffBefore = readAudit()
-nextCalls = 0
-feedToolCall('guard-test-2', 'call-guard-3', 'git status')
-const guardDisabled = await approval(bashRequest('guard-test-2', 'call-guard-3', 'git status'), nextAllowed)
-assert.equal(guardDisabled, 'allowed-once')
-assert.equal(readAudit().slice(guardOffBefore.length).split('\n').filter((line) => line.includes('GUARD   ')).length, 0, 'guard off writes no GUARD line')
-
 // 向后兼容：遗留 source（如已移除的 shadow-suggestion）仍能读取，规则不被删除。
 writeFileSync(allowlistPath, JSON.stringify({
   version: 3,
@@ -767,189 +638,8 @@ const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url),
 assert.equal(pkg.name, 'dsh-moongate', 'package name')
 assert.equal(pkg.license, 'MIT', 'license stays MIT')
 
-// 自学习：默认累计 3 次 SAFE（同签名）后生成 self-learned 规则；显式 false 不生成。
-const slPath = join(cwd, 'selflearn-' + Date.now() + '.txt')
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3, riskyThreshold: 1, semanticReuse: false, shadow: false,
-  sessionMemory: false, selfLearn: true, selfLearnThreshold: 3, selfLearnSessions: 1,
-  allowRules: []
-}), 'utf8')
-flashReply = 'SAFE'
-for (let i = 0; i < 3; i++) {
-  const callId = 'call-selflearn-' + i
-  feedToolCallTool('selflearn-test', callId, 'write', { path: slPath, content: 'x' })
-  nextCalls = 0
-  const out = await approval({
-    agent: { session: { id: 'selflearn-test', cwd } },
-    toolName: 'write', callId,
-    reason: 'escalate sandbox to danger-full-access: write ' + slPath,
-  }, nextAllowed)
-  assert.equal(out, 'allowed-once')
-  assert.equal(nextCalls, 0, 'self-learning SAFE auto-allows')
-}
-const selfLearned = (await callApi('/api/auto-approve/rules', 'GET')).json.config.allowRules
-  .find((r) => r && r.source === 'self-learned')
-assert.ok(selfLearned, 'three SAFE verdicts create a self-learned rule')
-
-const slOffPath = join(cwd, 'selflearn-off-' + Date.now() + '.txt')
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3, riskyThreshold: 1, semanticReuse: false, shadow: false,
-  sessionMemory: false, selfLearn: false, selfLearnThreshold: 3, selfLearnSessions: 1,
-  allowRules: []
-}), 'utf8')
-await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'selfLearn', value: false })
-for (let i = 0; i < 3; i++) {
-  const callId = 'call-selflearn-off-' + i
-  feedToolCallTool('selflearn-off', callId, 'write', { path: slOffPath, content: 'x' })
-  nextCalls = 0
-  const out = await approval({
-    agent: { session: { id: 'selflearn-off', cwd } },
-    toolName: 'write', callId,
-    reason: 'escalate sandbox to danger-full-access: write ' + slOffPath,
-  }, nextAllowed)
-  assert.equal(out, 'allowed-once')
-  assert.equal(nextCalls, 0, 'self-learning off still allows via Flash SAFE')
-}
-const noSelfLearned = (await callApi('/api/auto-approve/rules', 'GET')).json.config.allowRules
-  .find((r) => r && r.source === 'self-learned')
-assert.ok(!noSelfLearned, 'explicit selfLearn=false creates no self-learned rule')
-
-// 过宽签名不学习：家目录第一层（~/xxx.txt）连 3 次 SAFE 也不得沉淀规则（否则等于放行整个 ~）
-const slBroadPath = '~/selflearn-broad-' + Date.now() + '.txt'
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3, riskyThreshold: 1, semanticReuse: false, shadow: false,
-  sessionMemory: false, selfLearn: true, selfLearnThreshold: 3, selfLearnSessions: 1,
-  allowRules: []
-}), 'utf8')
-await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'selfLearn', value: true })
-for (let i = 0; i < 3; i++) {
-  const callId = 'call-selflearn-broad-' + i
-  feedToolCallTool('selflearn-broad', callId, 'write', { path: slBroadPath, content: 'x' })
-  nextCalls = 0
-  const out = await approval({
-    agent: { session: { id: 'selflearn-broad', cwd } },
-    toolName: 'write', callId,
-    reason: 'escalate sandbox to danger-full-access: write ' + slBroadPath,
-  }, nextAllowed)
-  assert.equal(out, 'allowed-once', 'broad signature still auto-allows via Flash SAFE')
-  assert.equal(nextCalls, 0)
-}
-const broadLearned = (await callApi('/api/auto-approve/rules', 'GET')).json.config.allowRules
-  .find((r) => r && r.source === 'self-learned')
-assert.ok(!broadLearned, 'broad ~/* signature is never self-learned')
-assert.ok(readFileSync(join(dataDir, 'audit.log'), 'utf8').includes('SELFLEARN-SKIP'), 'broad signature veto is audited')
-
-// 敏感目录不学习：深度够（~/.dsh/profiles/x.txt）但命中敏感清单，同样 3 次 SAFE 也不得沉淀规则
-const slSensitivePath = '~/.dsh/profiles/selflearn-' + Date.now() + '.txt'
-for (let i = 0; i < 3; i++) {
-  const callId = 'call-selflearn-sensitive-' + i
-  feedToolCallTool('selflearn-sensitive', callId, 'write', { path: slSensitivePath, content: 'x' })
-  nextCalls = 0
-  const out = await approval({
-    agent: { session: { id: 'selflearn-sensitive', cwd } },
-    toolName: 'write', callId,
-    reason: 'escalate sandbox to danger-full-access: write ' + slSensitivePath,
-  }, nextAllowed)
-  assert.equal(out, 'allowed-once', 'sensitive-path signature still auto-allows via Flash SAFE')
-  assert.equal(nextCalls, 0)
-}
-const sensitiveLearned = (await callApi('/api/auto-approve/rules', 'GET')).json.config.allowRules
-  .find((r) => r && r.source === 'self-learned')
-assert.ok(!sensitiveLearned, 'sensitive-prefix signature is never self-learned')
-assert.ok(/SELFLEARN-SKIP .*sensitive/.test(readFileSync(join(dataDir, 'audit.log'), 'utf8')), 'sensitive veto is audited with reason')
-
-// 隐藏目录的子目录同样不学习：~/.docker/keys/token.json（3 次 SAFE 也不得沉淀规则）
-const slDotPath = '~/.docker/keys/selflearn-' + Date.now() + '.json'
-for (let i = 0; i < 3; i++) {
-  const callId = 'call-selflearn-dot-' + i
-  feedToolCallTool('selflearn-dot', callId, 'write', { path: slDotPath, content: '{}' })
-  nextCalls = 0
-  const out = await approval({
-    agent: { session: { id: 'selflearn-dot', cwd } },
-    toolName: 'write', callId,
-    reason: 'escalate sandbox to danger-full-access: write ' + slDotPath,
-  }, nextAllowed)
-  assert.equal(out, 'allowed-once', 'dot-dir signature still auto-allows via Flash SAFE')
-  assert.equal(nextCalls, 0)
-}
-const dotLearned = (await callApi('/api/auto-approve/rules', 'GET')).json.config.allowRules
-  .find((r) => r && r.source === 'self-learned')
-assert.ok(!dotLearned, 'dot-dir subdirectory is never self-learned')
-assert.ok(/SELFLEARN-SKIP .*hidden-dir/.test(readFileSync(join(dataDir, 'audit.log'), 'utf8')), 'dot-dir veto is audited')
-
-// 深度 2 的家目录项目目录仍可学（~ 口径与文档一致：只挡 ~/* 与 /*）
-const slProjectPath = '~/selflearn-project-' + Date.now() + '/file.txt'
-for (let i = 0; i < 3; i++) {
-  const callId = 'call-selflearn-project-' + i
-  feedToolCallTool('selflearn-project', callId, 'write', { path: slProjectPath, content: 'x' })
-  nextCalls = 0
-  await approval({
-    agent: { session: { id: 'selflearn-project', cwd } },
-    toolName: 'write', callId,
-    reason: 'escalate sandbox to danger-full-access: write ' + slProjectPath,
-  }, nextAllowed)
-}
-const projectRule = (await callApi('/api/auto-approve/rules', 'GET')).json.config.allowRules
-  .find((r) => r && r.source === 'self-learned')
-assert.ok(projectRule, 'home project directory (depth 2) is still learnable')
-assert.ok(projectRule.signature.includes('~/selflearn-project-') || /\*\/file\.txt$/.test(projectRule.signature), 'learned signature keeps directory scoping: ' + projectRule.signature)
-
-// 闸门单元用例：归一化（..、//、大小写、符号链接）与清单覆盖
-const tooBroad = mod.signatureTooBroad
-assert.equal(tooBroad(['~/*']), 'too-broad ~/*')
-assert.equal(tooBroad(['/*']), 'too-broad /*')
-assert.equal(tooBroad(['/tmp/*']), 'too-broad /tmp/*')
-const probeRoot = join(process.env.DSH_HOME, 'gate-probe-' + Date.now())
-assert.equal(tooBroad([probeRoot + '/*.txt']), '', 'depth-2 directory under tmp home stays learnable')
-assert.equal(tooBroad(['~/gate-probe-' + Date.now() + '/*.txt']), '', 'depth-2 directory under home stays learnable')
-assert.ok(tooBroad(['/tmp/../etc/review-*.txt']).startsWith('sensitive'), '.. is collapsed before the sensitive check')
-assert.ok(tooBroad(['//etc/ssh/review-*.txt']).startsWith('sensitive'), 'double slash is collapsed')
-assert.ok(tooBroad(['~/.SSH/keys/review-*.txt']).startsWith('sensitive'), 'case-insensitive sensitive match')
-assert.ok(tooBroad(['~/Library/Messages/x/*.txt']).startsWith('sensitive'), '~/Library covered')
-assert.ok(tooBroad(['/opt/homebrew/x/*.txt']).startsWith('sensitive'), '/opt covered')
-assert.ok(tooBroad(['/var/db/x/*.txt']).startsWith('sensitive'), '/var/db covered')
-assert.equal(tooBroad(['/private/var/folders/ab/cd/*.txt']), '', 'macOS temp under /var/folders stays learnable')
-assert.ok(tooBroad(['/Users/otheruser/proj/*.txt']).startsWith('other-home'), 'other users home is rejected')
-
-// 毕业闸门（recordSignatureApproval）走同一判定：家目录点目录不可毕业。
-// 最小路径：graduationThreshold=1、graduationSessions=1，两次不同指纹的人工批准即达毕业条件。
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3, riskyThreshold: 1, semanticReuse: false, shadow: false,
-  sessionMemory: false, selfLearn: false, graduationThreshold: 1, graduationSessions: 1,
-  allowRules: [], denyRules: []
-}), 'utf8')
-await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'graduationThreshold', value: 1 })
-assert.equal((await callApi('/api/auto-approve/rules', 'GET')).json.config.graduationThreshold, 1, 'graduation threshold reloaded')
-const gradA = '~/.dsh/profiles/grada-' + Date.now() + '.txt'
-const gradB = '~/.dsh/profiles/gradb-' + Date.now() + '.txt'
-flashQueue.push('RISKY:neutral', 'DIFFERENT:neutral', 'RISKY:neutral', 'DIFFERENT:neutral')
-for (const [i, target] of [gradA, gradB].entries()) {
-  const callId = 'call-graduate-' + i
-  feedToolCallTool('graduate-test', callId, 'write', { path: target, content: 'x' })
-  nextCalls = 0
-  const out = await approval({
-    agent: { session: { id: 'graduate-test', cwd } },
-    toolName: 'write', callId,
-    reason: 'escalate sandbox to danger-full-access: write ' + target,
-  }, nextAllowed)
-  assert.equal(out, 'allowed-once', 'neutral write falls back to the human and is approved')
-  assert.equal(nextCalls, 1, 'neutral write asked the human')
-}
-const gradRules = (await callApi('/api/auto-approve/rules', 'GET')).json.config.allowRules
-assert.ok(!gradRules.some((r) => r && r.graduation), 'no graduation rule for a sensitive home dot-dir')
-assert.ok(/GRADUATE-SKIP .*签名不可学习：(sensitive|hidden-dir)/.test(readFileSync(join(dataDir, 'audit.log'), 'utf8')), 'graduation veto is audited')
-
-// 家目录第一层点目录（凭据常见位置）兜底 + 符号链接归一化
-assert.ok(tooBroad(['~/.docker/*.json']).startsWith('hidden-dir'), '~/.docker is not learnable')
-assert.ok(tooBroad(['~/.cargo/*.toml']).startsWith('hidden-dir'), '~/.cargo is not learnable')
-assert.ok(tooBroad(['~/.terraform.d/*.json']).startsWith('hidden-dir'), '~/.terraform.d is not learnable')
-assert.equal(tooBroad(['~/proj/.cache/*.txt']), '', 'deeper hidden segments stay learnable')
-const etcLink = join(process.env.DSH_HOME, 'etc-link')
-symlinkSync('/etc', etcLink)
-assert.ok(tooBroad([etcLink + '/*.conf']).startsWith('sensitive'), 'symlinked sensitive dir is resolved before the check')
-
-// ---- 回归：生产 10 周零触发但代码可达的三条路径（ESCALATE / PROMOTE / SELFLEARN-CAP）----
-// 目的：裁剪评估中确认它们“可达但零触发”，用测试锁定语义，避免以后被误删或静默失效。
+// ---- 回归：拒绝升级（ESCALATE）——生产零触发但代码可达 ----
+// 目的：锁定语义，避免以后被误删或静默失效。
 const auditPath = join(dataDir, 'audit.log')
 const readAuditLog = () => { try { return readFileSync(auditPath, 'utf8') } catch { return '' } }
 
@@ -984,53 +674,5 @@ await callApi('/api/auto-approve/counters-reset', 'POST', { sessionId: 'esc-test
 const escReset = await callApi('/api/auto-approve/counters?sessionId=esc-test', 'GET')
 assert.equal(escReset.json.consecutive, 0, 'counters reset clears consecutive')
 assert.equal(escReset.json.total, 0, 'counters reset clears total')
-
-// 2) PROMOTE：同一指纹在 2 个会话被人工确认后（带明确用户意图），晋升为 learned 规则。
-const promoAuditBefore = readAuditLog()
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3, riskyThreshold: 3, semanticReuse: false, shadow: false, guard: false,
-  sessionMemory: true, promotionSessions: 2, selfLearn: false,
-  graduationThreshold: 99, graduationSessions: 99, allowRules: [], denyRules: []
-}), 'utf8')
-flashReply = 'RISKY:neutral'
-flashQueue = []
-for (const sid of ['promote-a', 'promote-b']) {
-  nextCalls = 0
-  const out = await approval({
-    agent: { session: { id: sid, cwd } },
-    toolName: 'write',
-    callId: 'call-' + sid,
-    reason: 'escalate sandbox to workspace-write: 用户已确认 write ~/promote-proj/a.txt',
-  }, nextAllowed)
-  assert.equal(out, 'allowed-once')
-  assert.equal(nextCalls, 1, 'promotion candidate still asks the human: ' + sid)
-}
-const promoRules = (await callApi('/api/auto-approve/rules', 'GET')).json.config.allowRules.filter((r) => r && r.source === 'learned')
-assert.equal(promoRules.length, 1, 'cross-session promotion creates exactly one learned rule')
-assert.ok(JSON.stringify(promoRules[0]).includes('promote-proj'), 'promoted rule carries the confirmed fingerprint')
-assert.match(readAuditLog().slice(promoAuditBefore.length), /PROMOTE .*promote-proj/, 'promotion audited')
-
-// 3) SELFLEARN-CAP：自学习规则数达到上限后不再新增规则，并留下 SELFLEARN-CAP 审计行。
-const capAuditBefore = readAuditLog()
-writeFileSync(allowlistPath, JSON.stringify({
-  version: 3, riskyThreshold: 1, semanticReuse: false, shadow: false, guard: false,
-  sessionMemory: false, selfLearn: true, selfLearnThreshold: 1, selfLearnSessions: 1, selfLearnMaxRules: 1,
-  allowRules: [{ tool: 'bash', source: 'self-learned', signature: 'preexisting-sig' }]
-}), 'utf8')
-flashReply = 'SAFE'
-flashQueue = []
-const capPath = join(cwd, 'cap-project-' + Date.now() + '.txt')
-nextCalls = 0
-const capOut = await approval({
-  agent: { session: { id: 'cap-test', cwd } },
-  toolName: 'write',
-  callId: 'call-cap',
-  reason: 'escalate sandbox to workspace-write: write ' + capPath,
-}, nextAllowed)
-assert.equal(capOut, 'allowed-once')
-assert.equal(nextCalls, 0, 'flash-safe auto-allows before self-learning is evaluated')
-assert.match(readAuditLog().slice(capAuditBefore.length), /SELFLEARN-CAP .*已达自学习规则上限/, 'self-learning cap audited')
-const capRules = JSON.parse(readFileSync(allowlistPath, 'utf8')).allowRules.filter((r) => r && r.source === 'self-learned')
-assert.equal(capRules.length, 1, 'self-learning cap keeps the existing rule count')
 
 console.log('smoke: ok')

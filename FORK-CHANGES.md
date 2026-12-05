@@ -50,8 +50,8 @@
 `$DSH_HOME/auto-approve/`：
 
 - `allowlist.json`：规则与配置（含新增字段）
-- `learning.json`：确认制学习计数与样本
-- `memory.json`：会话批准记忆的跨会话累计 + 毕业进度
+- `learning.json`：确认制学习计数与样本（0.9.0 起不再读写）
+- `memory.json`：会话批准记忆的跨会话累计 + 毕业进度（0.9.0 起不再读写）
 - `audit.log`：判定审计（ALLOW/TRUST/SESSIONMEM/LEARN/GRADUATE/PROMOTE/NEGATIVE/ESCALATE/GUARD/…）
 - `events.jsonl`：审批事件（供审批视图，含 remembered/args 等字段）
 - `snapshots/`：自动放行前文件快照
@@ -84,3 +84,18 @@
 | Shadow 建议规则链路（`aggregateShadowSuggestions`、`'shadow-suggestion'` 来源、`/api/auto-approve/shadow-suggestions`、设置页「创建规则」按钮） | 10 周 289 条 `shadow-candidate` 全部来自 2026-11-14 一天（当天临时开启 shadow）；0 条被采纳为规则；分组键含 cwd/commandPattern/category，但 289 条候选带这两个字段的是 0 条，262 条互不相同的命令被并成一组；用被删实现重放生产 `events.jsonl` 只得到 1 条建议（`contains: domain/www`，来自 justification 被误当成路径的片段），即噪音而非可用规则 | 删除聚合函数、HTTP 路由与前端候选/建议 UI（CSS、state、fetch、按钮） | 无：shadow 模式本身、`wouldPath` 记录与按项目统计保留；历史 `shadow-candidate` 事件仍被 `project-stats` 统计 |
 | guard-observe 事件记录（`guard-candidate`） | 84 条记录（2026-11-18/19/20），无任何决策消费者：`aggregateProjectStats` 显式跳过、决策构成/自动率全部排除，仅记录页展示；该模式本就不改变审批结果 | 降级为显式调试开关：`observeGuardCandidate` 不再写 `events.jsonl`，只在 `audit.log` 追加 `GUARD ... repeat/total/files sig=<掩码签名>` 行；`config.guard` 开关保留 | 历史 `guard-candidate` 事件仍可读、仍被 `project-stats` 忽略；`guard` 字段与开关语义不变，`allowlist.json` 无需迁移 |
 | PROMOTE（跨会话晋升）、SELFLEARN-CAP（自学习规则上限）、ESCALATE（`denyEscalate*` 拒绝升级） | 代码均可达；10 周全库审计计数 PROMOTE 0 / PROMOTE-SKIP 0 / SELFLEARN-CAP 0 / ESCALATE 0（全库 `manual-rejected` 为 0，拒绝升级没有输入） | 保留并补 `scripts/smoke.mjs` 回归：3 次拒绝触发 `escalate` 事件 + 计数 API、2 个会话确认后 `learned` 规则、自学习达上限后不再新增并写 `SELFLEARN-CAP` | 无（不删除）；测试锁定语义，防止未来重构静默失效 |
+
+## 8. v0.9.0 确认制学习整链移除
+
+依据 2026-11-13 → 2026-12-05 的真实审计数据（`~/.dsh/auto-approve/`）整链删除，判定标准同 0.8.0：7 天内是否改变「问人/放行」结果、是否有下游消费者、删除是否破坏旧配置。
+
+| 路径 | 证据 | 动作 |
+| --- | --- | --- |
+| 自学习（`selfLearn*`）、签名宽窄闸门、`SELFLEARN-SKIP` | 历史仅 3 次 `SELFLEARN`，生成 2 条规则（11-13、11-16），11-20 `selfLearnSessions` 1→2 时被停用，两规则合计命中 1 次（11-13）；宽签名闸门此后拦下全部候选（63 条 SKIP，末次 2026-12-05，hidden-dir / too-broad / sensitive） | 删除自学习、闸门、`memory.json` 的 `selfLearn` 段与设置页入口 |
+| 会话记忆、跨会话晋升、签名毕业 | `SESSIONMEM` 5 次（末次 11-11），`PROMOTE` 0，`GRADUATE` 1 次（11-11），`memory.json` 44 条签名（36/6/2），6 条 count-2 因闸门先拒后计被冻结 | 删除 `memoryStore`/`rememberApproved`/`recordSignatureApproval`/`demoteLearned` 与 `memory.json` |
+| 中立计数 + 语义复用（`semanticReuse`、`riskyThreshold`） | `SEMANTIC` 0，`SIMDIFF` 2（11-11）；全库人工拒绝 0 次，计数路径没有有效输入；80/592 中立批准后同类操作仍会再问 | 删除计数、SAME/DIFFERENT 验证与 4f 学习分支；中立一律人工 |
+| 两段式 / stage1 | 默认关；`STAGE1` 0（近两周），末次 11-20；快筛模型无收益 | 删除 `twoStage`、`stage1Provider/Model` 与相关提示词 |
+| 执行止损观察（`guard`） | 946 条 `GUARD` 审计行，无任何下游消费者；`guard-candidate` 早已被统计排除 | 删除观察器、设置卡与 `guard` 配置 |
+| 人工拒绝升级 | 0 次人工拒绝 → 保留但改为无计数：拒绝时按指纹写入 `denyRules`，下次直接人工 | 保留（简化实现） |
+
+保留并验证：Flash 判定、硬类别、DENY 关键词、白名单/记住、`trustRoots`、`projectTrust`、`denyRules`、`denyEscalate*`、Shadow、只读快速路径、快照、审计与仪表盘。旧 `allowRules` 中带 `category`/`signature` 的规则仍走「历史沉淀规则」分支生效。

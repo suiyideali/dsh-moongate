@@ -145,13 +145,6 @@ window.__ModuleLoader__.load({
 .ag-set-tag-red{color:var(--dsw-alias-state-error-primary);background:var(--dsw-alias-interactive-bg-hover-danger)}
 .ag-set-grid{grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px;display:grid}
 .ag-set-hc{box-sizing:border-box;border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);border-radius:8px;color:var(--dsw-alias-label-secondary);align-items:center;justify-content:center;gap:6px;height:30px;font-size:12px;line-height:18px;display:inline-flex}
-.ag-set-learn{flex-direction:column;gap:8px;display:flex}
-.ag-set-learn-item{border:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1);border-radius:8px;align-items:center;gap:8px;padding:6px 10px;min-width:0;display:flex}
-.ag-set-learn-info{flex:1 1 auto;min-width:0;flex-direction:column;gap:2px;display:flex}
-.ag-set-learn-key{color:var(--dsw-alias-label-primary);font-size:12px;line-height:18px;font-family:var(--ds-font-family-code);word-break:break-all}
-.ag-set-learn-sub{color:var(--dsw-alias-label-tertiary);font-size:11px;line-height:16px}
-.ag-set-learn-stop{flex:none;height:24px;color:var(--dsw-alias-state-error-primary);cursor:pointer;font:inherit;background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:12px;align-items:center;padding:0 10px;font-size:12px;line-height:24px;display:inline-flex;white-space:nowrap}
-.ag-set-learn-stop:hover{background:var(--dsw-alias-interactive-bg-hover-danger)}
 .ag-diff-overlay{position:fixed;inset:0;z-index:900;display:flex;align-items:center;justify-content:center;background:var(--dsw-alias-bg-mask-1);backdrop-filter:var(--dsw-mask-blur)}
 .ag-diff-panel{box-sizing:border-box;width:min(760px,calc(100vw - 48px));max-height:min(720px,calc(100vh - 48px));display:flex;flex-direction:column;background:var(--dsw-alias-bg-layer-2);border:1px solid var(--dsw-alias-border-l1);border-radius:16px;box-shadow:var(--dsw-shadow-lv3);overflow:hidden}
 .ag-diff-head{box-sizing:border-box;flex:none;border-bottom:1px solid var(--dsw-alias-border-l2);padding:12px 14px;display:flex;flex-direction:column;gap:4px}
@@ -228,7 +221,6 @@ window.__ModuleLoader__.load({
 .ag-onboard-title{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary);margin-bottom:2px}
 .ag-onboard-text{font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary)}
 .ag-onboard-actions{display:flex;gap:8px;margin-left:auto;flex:none}
-.ag-learn-note{margin:8px 0 10px;padding:8px 10px;border-radius:8px;background:var(--dsw-alias-bg-layer-1);font-size:12px;line-height:1.55;color:var(--dsw-alias-label-secondary)}
 .ag-tabbar{flex:none;display:flex;align-items:center;gap:4px;padding:6px 14px;border-bottom:1px solid var(--dsw-alias-border-l1)}
 .ag-tab{border:none;background:transparent;height:28px;padding:0 10px;border-radius:8px;font:inherit;font-size:12px;line-height:20px;color:var(--dsw-alias-label-secondary);cursor:pointer;position:relative}
 .ag-tab:hover{background:var(--dsw-alias-interactive-bg-hover)}
@@ -367,7 +359,6 @@ window.__ModuleLoader__.load({
         readonly: T('只读命令', 'Read-only command'),
         'project-trust': T('项目信任', 'Project trust'),
         'shadow-candidate': T('Shadow 候选', 'Shadow candidates'),
-        'guard-candidate': T('止损观察', 'Stop-loss observation'),
       }
     }
     const VERDICT_NEUTRAL = new Set(['rule', 'learned', 'fpHit', 'flash-same', 'readonly', 'project-trust'])
@@ -461,7 +452,7 @@ window.__ModuleLoader__.load({
               if (!alive) return
               if (evs.length === 0) return
               // 观察事件不是判定结果，不弹审批提示条；游标仍推进到最后一条
-              const visible = evs.filter(function (ev) { return (ev.kind || 'auto') !== 'guard-candidate' })
+              const visible = evs
               sinceRef.current = evs[evs.length - 1].id
               if (visible.length === 0) return
               const last = visible[visible.length - 1]
@@ -510,10 +501,8 @@ window.__ModuleLoader__.load({
         tagText = T('人工审批中','Pending approval')
         glyph = React.createElement('span', { className: 'ag-notice-glyph-warn' }, '◔')
       } else if (kind === 'manual-approved') {
-        const lc = notice.learningCount !== undefined ? notice.learningCount : null
-        const th = notice.threshold || 3
         title = T('人工审批通过：','Approved by you: ') + (notice.justification || notice.reason || '')
-        tagText = lc !== null ? ('学习 ' + lc + '/' + th + '，满 ' + th + ' 次后自动放行') : T('人工审批通过','Approved by you')
+        tagText = T('人工审批通过','Approved by you')
         glyph = React.createElement('span', { className: 'ag-notice-glyph-warn' }, '✓')
       } else if (kind === 'manual-rejected') {
         title = T('已拒绝：','Rejected: ') + (notice.justification || notice.reason || '')
@@ -967,23 +956,19 @@ window.__ModuleLoader__.load({
         if (k === 'manual-rejected') return 'rejected'
         if (k === 'escalate') return 'escalate'
         if (k === 'shadow-candidate') return 'shadow'
-        if (k === 'guard-candidate') return 'guard'
         return 'auto'
       }
       const rows = (events || []).filter(function (ev) { return (ev.kind || 'auto') !== 'manual-pending' })
-      const counts = { auto: 0, approved: 0, rejected: 0, escalate: 0, shadow: 0, guard: 0 }
+      const counts = { auto: 0, approved: 0, rejected: 0, escalate: 0, shadow: 0 }
       rows.forEach(function (ev) { counts[kindKey(ev)] = (counts[kindKey(ev)] || 0) + 1 })
       const total = rows.length
-      // 止损观察不是审批决策：决策类百分比用“去掉 guard 的分母”，避免观察期稀释自动率
-      const decisionTotal = Math.max(0, total - counts.guard)
-      const pct = function (n) { return decisionTotal ? Math.round(n * 100 / decisionTotal) : 0 }
+      const pct = function (n) { return total ? Math.round(n * 100 / total) : 0 }
       const rulesCfg = (rulesSnap && rulesSnap.config) || {}
       const allowRules = rulesCfg.allowRules || []
       const trustRoots = rulesCfg.trustRoots || []
       const ruleStats = {
         total: allowRules.length,
         self: allowRules.filter(function (r) { return r && r.source === 'self-learned' }).length,
-        graduated: allowRules.filter(function (r) { return r && r.graduation }).length,
         trust: trustRoots.length,
       }
       const q = String(query || '').trim().toLowerCase()
@@ -1015,7 +1000,7 @@ window.__ModuleLoader__.load({
       }
       const trendMap = {}
       trend.forEach(function (t) { trendMap[t.key] = t })
-      const decisionRows = rows.filter(function (ev) { return (ev.kind || 'auto') !== 'guard-candidate' })
+      const decisionRows = rows
       decisionRows.forEach(function (ev) { const k = dayKey(ev.ts); if (trendMap[k]) trendMap[k].count += 1 })
       const trendMax = Math.max.apply(null, trend.map(function (t) { return t.count }).concat([1]))
       const toolCounts = {}
@@ -1026,7 +1011,6 @@ window.__ModuleLoader__.load({
         ['all', T('全部','All'), total],
         ['auto', T('自动放行','Auto-approved'), counts.auto],
         ['shadow', T('Shadow 候选','Shadow candidates'), counts.shadow],
-        ['guard', T('止损观察','Stop-loss observation'), counts.guard],
         ['approved', T('人工通过','Approved by you'), counts.approved],
         ['rejected', T('已拒绝','Rejected'), counts.rejected],
         ['escalate', T('需人工介入','Needs human attention'), counts.escalate],
@@ -1067,9 +1051,7 @@ window.__ModuleLoader__.load({
         let glyph = React.createElement(GlyphCheck, null)
         let glyphCls = 'ag-row-glyph'
         if (kind === 'manual-approved') {
-          const lc = ev.learningCount !== undefined ? ev.learningCount : null
-          const th = ev.threshold || 3
-          tagText = lc !== null ? ('人工通过 · 学习 ' + lc + '/' + th) : T('人工通过','Approved by you')
+          tagText = T('人工通过','Approved by you')
           tagCls = 'ag-tag-warn'
           glyphCls = 'ag-row-glyph-warn'
           glyph = React.createElement('span', null, '✓')
@@ -1088,11 +1070,7 @@ window.__ModuleLoader__.load({
           tagText = 'Shadow 候选 · 本可自动放行' + (shadowPathLabels()[wp] ? ' · ' + shadowPathLabels()[wp] : '')
           tagCls = 'ag-tag-neutral'
           glyph = React.createElement('span', null, '◌')
-        } else if (kind === 'guard-candidate') {
-          const g = ev.guard || {}
-          tagText = T('止损观察 · 同类第 ','Stop-loss observation · repeat ') + (g.repeat || 1) + T(' 次','') + (g.files ? ' · ' + g.files + T(' 个文件',' files') : '')
-          tagCls = 'ag-tag-neutral'
-          glyph = React.createElement('span', null, '◎')
+
         } else {
           tagText = T('自动放行 · ','Auto-approved · ') + (verdictLabels()[ev.verdict] || ev.verdict || 'auto')
           tagCls = 'ag-tag' + (VERDICT_NEUTRAL.has(ev.verdict) ? ' ag-tag-neutral' : '')
@@ -1123,7 +1101,7 @@ window.__ModuleLoader__.load({
               ? React.createElement('div', { className: 'ag-row-meta', title: ev.cwd }, T('目录：','Cwd: ') + String(ev.cwd).slice(0, 180))
               : null,
             React.createElement('div', { className: 'ag-row-actions' },
-              kind !== 'manual-rejected' && kind !== 'escalate' && kind !== 'shadow-candidate' && kind !== 'guard-candidate' && ev.mode
+              kind !== 'manual-rejected' && kind !== 'escalate' && kind !== 'shadow-candidate' && ev.mode
                 ? React.createElement('button', {
                     type: 'button', className: 'ag-remember-btn' + (isRemembered ? ' ag-remember-btn-on' : '') + (errored ? ' ag-remember-btn-error' : ''),
                     disabled: busy,
@@ -1191,13 +1169,9 @@ window.__ModuleLoader__.load({
           ? React.createElement('div', { className: 'ag-onboard' },
               React.createElement('div', { className: 'ag-onboard-body' },
                 React.createElement('div', { className: 'ag-onboard-title' },
-                  rulesCfg.selfLearn !== false
-                    ? T('自学习已开启（推荐）','Self-learning is on (recommended)')
-                    : T('自学习当前关闭','Self-learning is currently off')),
+                  T('默认策略已生效','Default policy is active')),
                 React.createElement('div', { className: 'ag-onboard-text' },
-                  rulesCfg.selfLearn !== false
-                    ? T('你批准过的同类操作会先在当前会话复用，再跨会话沉淀为全局规则；Flash 累计 SAFE 判定也会自动学习。删除、凭据、远程/生产等危险类别仍然转人工。','Approved repeats are reused in this session and promoted across sessions; repeated Flash SAFE verdicts also learn automatically. Dangerous categories still ask you.')
-                    : T('你仍然可以开启自学习，让 Flash 累计 SAFE 的操作自动沉淀；跨会话晋升和签名毕业不受影响。','You can enable self-learning so repeated Flash SAFE operations are learned; cross-session promotion and graduation still work.')),
+                  T('只读命令、白名单规则与 Flash 判为安全（SAFE）的操作自动放行；删除、凭据、远程/生产等危险操作始终转人工。你批准过的同类操作下次会直接放行。','Read-only commands, allowlist rules and Flash SAFE operations are auto-approved; destructive, credential and remote/production operations always ask you. Approved repeats pass automatically.')),
               ),
               React.createElement('div', { className: 'ag-onboard-actions' },
                 React.createElement('button', {
@@ -1238,7 +1212,6 @@ window.__ModuleLoader__.load({
           React.createElement('div', { className: 'ag-stat-grid ag-stat-grid-primary' },
             stat(T('自动放行','Auto-approved'), counts.auto, pct(counts.auto) + '% · Flash / 规则'),
             stat(T('Shadow 候选','Shadow candidates'), counts.shadow, pct(counts.shadow) + '% · 仅观察'),
-            stat(T('止损观察','Stop-loss observation'), counts.guard, T('仅记录，不计入审批','recorded only')),
             stat(T('人工通过','Approved by you'), counts.approved, pct(counts.approved) + '%'),
             stat(T('已拒绝','Rejected'), counts.rejected, pct(counts.rejected) + '%'),
             stat(T('需人工介入','Needs human attention'), counts.escalate, pct(counts.escalate) + '%'),
@@ -1259,12 +1232,10 @@ window.__ModuleLoader__.load({
               React.createElement('span', null, '拒绝 ' + counts.rejected),
               React.createElement('span', null, '升级 ' + counts.escalate),
             ),
-            counts.guard > 0 ? React.createElement('div', { className: 'ag-dash-hint' }, T('止损观察 ','Stop-loss observation ') + counts.guard + T(' 条（仅记录，不计入上面的审批构成）',' (recorded only, excluded from the decision mix)')) : null,
           ),
           React.createElement('div', { className: 'ag-substat-grid' },
             substat(T('规则总数','Rules'), ruleStats.total),
-            substat(T('自学习','Self-learned'), ruleStats.self),
-            substat(T('已毕业','Graduated'), ruleStats.graduated),
+            substat(T('自动沉淀','Learned'), ruleStats.self),
             substat(T('信任目录','Trusted dirs'), ruleStats.trust),
           ),
           React.createElement('div', { className: 'ag-dash-cols' },
@@ -1416,7 +1387,7 @@ window.__ModuleLoader__.load({
               React.createElement('div', { className: 'ag-settings-nav' },
                 React.createElement('div', { className: 'ag-settings-title' }, T('自动审批设置','Auto-approval settings')),
                 React.createElement('div', { className: 'ag-settings-chips' },
-                  [['language', T('界面语言','Language')], ['setup', '初始化'], ['pipeline', '判定管道'], ['deny', '① DENY'], ['allow', '② 白名单'], ['denyrules', '③ 永久人工'], ['flash', '④ Flash'], ['shadow', 'Shadow'], ['guard', '止损观察'], ['learning', '⑤ 学习与沉淀'], ['library', '⑥ 规则库']].map(function (item) {
+                  [['language', T('界面语言','Language')], ['setup', '初始化'], ['pipeline', '判定管道'], ['deny', '① DENY'], ['allow', '② 白名单'], ['denyrules', '③ 永久人工'], ['flash', '④ Flash'], ['shadow', 'Shadow'], ['library', '⑤ 规则库']].map(function (item) {
                     return React.createElement('button', {
                       type: 'button', key: item[0], className: 'ag-settings-chip',
                       onClick: function () { scrollToSection('ag-tabsec-' + item[0]) },
@@ -1466,23 +1437,15 @@ window.__ModuleLoader__.load({
       const [libTab, setLibTab] = React.useState('allow')
       const [libQuery, setLibQuery] = React.useState('')
       const [newRule, setNewRule] = React.useState({ tool: '', mode: '', category: '', contains: '' })
-      const [threshold, setThreshold] = React.useState('3')
       const [timeoutMs, setTimeoutMs] = React.useState('20000')
       const [newTrustRoot, setNewTrustRoot] = React.useState('')
       const [newLibTrustRoot, setNewLibTrustRoot] = React.useState('')
       const [newLibProjectRoot, setNewLibProjectRoot] = React.useState('')
       const [editingRule, setEditingRule] = React.useState(null)
       const [editError, setEditError] = React.useState('')
-      const [stage1Provider, setStage1Provider] = React.useState('')
-      const [stage1Model, setStage1Model] = React.useState('')
-      const [selfLearnThreshold, setSelfLearnThreshold] = React.useState('3')
-      const [selfLearnSessions, setSelfLearnSessions] = React.useState('1')
-      const [promotionSessions, setPromotionSessions] = React.useState('2')
-      const [graduationThreshold, setGraduationThreshold] = React.useState('3')
-      const [graduationSessions, setGraduationSessions] = React.useState('2')
       const [languagePref, setLanguagePref] = React.useState(readLanguagePref())
 
-      const [collapsedCards, setCollapsedCards] = React.useState({ language: true, setup: true, pipeline: true, deny: true, allow: true, denyrules: true, flash: true, shadow: true, guard: true, learning: true, library: true })
+      const [collapsedCards, setCollapsedCards] = React.useState({ language: true, setup: true, pipeline: true, deny: true, allow: true, denyrules: true, flash: true, shadow: true, library: true })
 
       const toggleSettingCard = function (e) {
         const target = e.target
@@ -1507,15 +1470,7 @@ window.__ModuleLoader__.load({
           .then(function (data) {
             if (data && data.config) {
               setSnapshot(data)
-              setThreshold(String(data.config.riskyThreshold))
               setTimeoutMs(String(data.config.judgeTimeoutMs))
-              if (data.config.promotionSessions) setPromotionSessions(String(data.config.promotionSessions))
-              if (data.config.graduationThreshold) setGraduationThreshold(String(data.config.graduationThreshold))
-              if (data.config.graduationSessions) setGraduationSessions(String(data.config.graduationSessions))
-              setStage1Provider(String(data.config.stage1Provider || ''))
-              setStage1Model(String(data.config.stage1Model || ''))
-              if (data.config.selfLearnThreshold) setSelfLearnThreshold(String(data.config.selfLearnThreshold))
-              if (data.config.selfLearnSessions) setSelfLearnSessions(String(data.config.selfLearnSessions))
               setError(null)
             } else {
               setError('加载规则失败：' + JSON.stringify(data).slice(0, 200))
@@ -1556,7 +1511,6 @@ window.__ModuleLoader__.load({
             denyRules: (snapshot && snapshot.config && snapshot.config.denyRules) || [],
             trustRoots: (snapshot && snapshot.config && snapshot.config.trustRoots) || [],
             projectTrust: (snapshot && snapshot.config && snapshot.config.projectTrust) || [],
-            graduation: (snapshot && snapshot.graduation) || [],
           }
           const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
           const url = URL.createObjectURL(blob)
@@ -1599,10 +1553,6 @@ window.__ModuleLoader__.load({
       const preDeny = new Set(predefined.denyKeywords || [])
       const preAllow = (predefined.allowRules || []).map(function (r) { return JSON.stringify(r) })
       const preHard = new Set(predefined.hardCategories || [])
-      const learnStats = snapshot.learning && snapshot.learning.stats ? snapshot.learning.stats : {}
-      const learnHistory = snapshot.learning && snapshot.learning.history ? snapshot.learning.history : {}
-      const statKeys = Object.keys(learnStats)
-      const histKeys = Object.keys(learnHistory)
       const field = function (label, control, hint) {
         return React.createElement('div', { className: 'ag-field', key: label },
           React.createElement('span', { className: 'ag-field-label' }, label),
@@ -1806,7 +1756,7 @@ window.__ModuleLoader__.load({
               },
             }, '添加'),
           ),
-          React.createElement('div', { className: 'ag-set-empty', style: { padding: '0 0 2px' } }, '筛选 / 启停 / 导出 / 证据：见下方 ⑥ 规则库。'),
+          React.createElement('div', { className: 'ag-set-empty', style: { padding: '0 0 2px' } }, '筛选 / 启停 / 导出 / 证据：见下方 ⑤ 规则库。'),
           (cfg.allowRules || []).length === 0
             ? React.createElement('div', { className: 'ag-set-empty' }, '无白名单规则')
             : React.createElement('div', { className: 'ag-set-list' },
@@ -1866,7 +1816,7 @@ window.__ModuleLoader__.load({
               React.createElement('span', { className: 'ag-set-stage' }, '④ Flash 判定'),
               '判定超时'),
             React.createElement('p', { className: 'ag-set-card-sub' },
-              '管道第四步：Flash 判断超时（超时自动重试 1 次，仍失败转人工）。人工确认阈值已移到 ⑤ 学习与沉淀。')),
+              '管道第四步：Flash 判断超时（超时自动重试 1 次，仍失败转人工）。')),
           React.createElement('div', { className: 'ag-set-row' },
             React.createElement('span', { className: 'ag-set-item-meta' }, 'Flash 判断超时(ms)：'),
             React.createElement('input', {
@@ -1887,7 +1837,7 @@ window.__ModuleLoader__.load({
               React.createElement('span', { className: 'ag-set-stage' }, 'Shadow'),
               '观察模式'),
             React.createElement('p', { className: 'ag-set-card-sub' },
-              '开启后，命中原有自动放行路径（信任目录、会话记忆、白名单规则、Flash SAFE、沉淀规则、已确认操作）的请求仍转人工；系统只记录一条 Shadow 候选，告诉你“如果关闭观察，这次本可自动放行”。观察期不写规则、不写学习计数、不生成快照。')),
+              '开启后，命中原有自动放行路径（信任目录、白名单规则、Flash SAFE 等）的请求仍转人工；系统只记录一条 Shadow 候选，告诉你“如果关闭观察，这次本可自动放行”。观察期不写规则、不生成快照。')),
           React.createElement('div', { className: 'ag-set-row' },
             React.createElement('span', { className: 'ag-set-item-meta' }, 'Shadow 模式：'),
             switchToggle(cfg.shadow === true, function () { api({ op: 'set', kind: 'shadow', value: !(cfg.shadow === true) }) }, 'Shadow 模式'),
@@ -1900,145 +1850,17 @@ window.__ModuleLoader__.load({
           ),
         ),
 
-        // ---- 执行止损调试日志（只写 audit.log，不阻断也不写事件） ----
-        React.createElement('div', { className: 'ag-set-card' + (collapsedCards.guard ? ' ag-set-collapsed' : ''), id: idPrefix + 'guard' },
-          React.createElement('div', { className: 'ag-set-card-head', role: 'button', tabIndex: 0, 'aria-expanded': !collapsedCards.guard },
-            React.createElement('div', { className: 'ag-set-card-title' },
-              React.createElement('span', { className: 'ag-set-stage' }, '调试'),
-              '执行止损调试日志'),
-            React.createElement('p', { className: 'ag-set-card-sub' },
-              '只写审计日志：开启后每次审批都会向 audit.log 追加一行 GUARD 记录（操作签名、同类重复次数、涉及文件数），用于排查“反复改同一个文件/反复重试同一命令”的迹象。它不改变任何审批结果，不写规则、不写学习计数，也不产生「记录」页事件。')),
-          React.createElement('div', { className: 'ag-set-row' },
-            React.createElement('span', { className: 'ag-set-item-meta' }, '止损观察日志：'),
-            switchToggle(cfg.guard === true, function () { api({ op: 'set', kind: 'guard', value: !(cfg.guard === true) }) }, '执行止损观察'),
-            React.createElement('span', { className: 'ag-set-item-meta' },
-              cfg.guard === true ? '调试中：只写 audit.log，审批结果不变' : '当前关闭：不写止损调试日志'),
-          ),
-          React.createElement('div', { className: 'ag-set-row' },
-            React.createElement('span', { className: 'ag-set-item-meta' },
-              '临时目录（/tmp、/private/var/folders 等）不计入文件数；v0.8.0 起只写审计日志，旧版「止损观察」事件仍可在「记录」页查看。'),
-          ),
-        ),
-
-        // ---- 自动学习（⑤ 会话记忆 / 晋升 / 毕业 / 自学习） ----
-        React.createElement('div', { className: 'ag-set-card' + (collapsedCards.learning ? ' ag-set-collapsed' : ''), id: idPrefix + 'learning' },
-          React.createElement('div', { className: 'ag-set-card-head', role: 'button', tabIndex: 0, 'aria-expanded': !collapsedCards.learning },
-            React.createElement('div', { className: 'ag-set-card-title' },
-              React.createElement('span', { className: 'ag-set-stage' }, '⑤ 学习与沉淀'),
-              '人工确认 · 会话记忆 · 晋升 · 毕业 · 自学习'),
-            React.createElement('p', { className: 'ag-set-card-sub' },
-              '两层学习合并：人工确认累计会沉淀为规则；会话记忆/晋升/毕业/自学习则从批准和 Flash SAFE 判定中零点击沉淀。信任目录与规则管理在 ⑥ 规则库。'),
-          React.createElement('div', { className: 'ag-learn-note' },
-            cfg.selfLearn !== false
-              ? '自学习已开启：Flash 累计 ' + (cfg.selfLearnThreshold || 3) + ' 次 SAFE（至少 ' + (cfg.selfLearnSessions || 1) + ' 个会话）后自动沉淀为全局规则；可随时关闭。'
-              : '自学习当前关闭：会话记忆、跨会话晋升、签名毕业仍会基于你的人工批准工作。')),
-          React.createElement('div', { className: 'ag-set-group' },
-            React.createElement('div', { className: 'ag-set-group-title' }, '人工确认学习'),
-            field('人工确认阈值（次数）',
-              [React.createElement('input', { key: 'i', className: 'ag-set-input ag-set-input-num', type: 'number', min: 1, value: threshold, onChange: function (e) { setThreshold(e.target.value) } }),
-               React.createElement('button', { key: 'b', type: 'button', className: 'ag-set-btn ag-btn-xs', disabled: busy, onClick: function () { api({ op: 'set', kind: 'riskyThreshold', value: Number(threshold) }) } }, '保存')],
-              '同一「工具|模式|类别」确认满 N 次后，第 N+1 次起自动放行并沉淀规则'),
-            statKeys.length === 0
-              ? React.createElement('div', { className: 'ag-set-empty' }, '暂无正在学习的内容')
-              : React.createElement('div', { className: 'ag-set-learn' },
-                  statKeys.map(function (k) {
-                    const samples = (learnHistory[k] || []).map(function (s) { return (s && (s.fp || s.ctx)) || '' }).join(' / ').slice(0, 160)
-                    return React.createElement('div', { className: 'ag-set-learn-item', key: k },
-                      React.createElement('div', { className: 'ag-set-learn-info' },
-                        React.createElement('span', { className: 'ag-set-learn-key' }, k),
-                        React.createElement('span', { className: 'ag-set-learn-sub' },
-                          '已确认 ' + learnStats[k] + '/' + cfg.riskyThreshold + (samples ? ' · ' + samples : '')),
-                      ),
-                      React.createElement('button', {
-                        type: 'button', className: 'ag-set-learn-stop', title: '终止学习（删除计数与样本）',
-                        onClick: function () {
-                          if (!window.confirm('终止「' + k + '」的学习？将删除其确认计数与样本。')) return
-                          api({ op: 'remove', kind: 'learning', value: k })
-                        },
-                      }, '终止'),
-                    )
-                  }),
-                ),
-          ),
-          React.createElement('div', { className: 'ag-set-group-title' }, '自动学习（零点击）'),
-          !cfg.onboarded
-            ? React.createElement('div', { className: 'ag-alert' },
-                React.createElement('div', { className: 'ag-alert-title' },
-                  cfg.selfLearn !== false ? '自动学习已开启（推荐）' : '自动学习已就绪'),
-                React.createElement('div', { className: 'ag-alert-text' },
-                  cfg.selfLearn !== false
-                    ? '自学习、会话记忆、跨会话晋升默认开启。你不需要先配置：正常批准几次，规则会自动沉淀并在不同会话间复用；危险类别仍转人工。'
-                    : '会话记忆与跨会话晋升已开启；自学习当前关闭。可以现在开启，让 Flash SAFE 的同类操作也自动沉淀。'),
-                React.createElement('div', { className: 'ag-set-row' },
-                  React.createElement('button', {
-                    type: 'button', className: 'ag-set-btn ag-btn-xs ag-set-btn-primary',
-                    onClick: function () { api({ op: 'set', kind: 'onboarded', value: true }) },
-                  }, '知道了，开始使用'),
-                  cfg.selfLearn === false
-                    ? React.createElement('button', {
-                        type: 'button', className: 'ag-set-btn ag-btn-xs',
-                        onClick: function () { api({ op: 'set', kind: 'selfLearn', value: true }); api({ op: 'set', kind: 'onboarded', value: true }) },
-                      }, '开启自学习')
-                    : React.createElement('button', {
-                        type: 'button', className: 'ag-set-btn ag-btn-xs',
-                        onClick: function () { api({ op: 'set', kind: 'selfLearn', value: false }); api({ op: 'set', kind: 'onboarded', value: true }) },
-                      }, '暂时关闭自学习'),
-                ),
-              )
-            : null,
-          React.createElement('div', { className: 'ag-set-group' },
-            React.createElement('div', { className: 'ag-set-group-title' }, '自动学习参数'),
-            field('会话记忆',
-              switchToggle(cfg.sessionMemory !== false, function () { api({ op: 'set', kind: 'sessionMemory', value: !(cfg.sessionMemory !== false) }) }, '会话记忆'),
-              '本会话人工批准过的同操作直接放行'),
-            field('两段式判定',
-              switchToggle(cfg.twoStage === true, function () { api({ op: 'set', kind: 'twoStage', value: !(cfg.twoStage === true) }) }, '两段式判定'),
-              '快筛 + 复评；当前快筛模型偏保守，默认关'),
-            field('语义近似复用',
-              switchToggle(cfg.semanticReuse === true, function () { api({ op: 'set', kind: 'semanticReuse', value: !(cfg.semanticReuse === true) }) }, '语义近似复用'),
-              '一次人工批准后，同类操作由 Flash 语义验证；默认关，不沉淀规则'),
-            field('自学习',
-              switchToggle(cfg.selfLearn === true, function () { api({ op: 'set', kind: 'selfLearn', value: !(cfg.selfLearn === true) }) }, '自学习'),
-              '从 Flash 累计 SAFE 判定毕业（无人工确认）'),
-            field('跨会话晋升（会话数）',
-              [React.createElement('input', { key: 'i', className: 'ag-set-input ag-set-input-num', type: 'number', min: 1, value: promotionSessions, onChange: function (e) { setPromotionSessions(e.target.value) } }),
-               React.createElement('button', { key: 'b', type: 'button', className: 'ag-set-btn ag-btn-xs', disabled: busy, onClick: function () { api({ op: 'set', kind: 'promotionSessions', value: Number(promotionSessions) }) } }, '保存')],
-              '同一操作在多个会话确认后沉淀全局规则'),
-            field('毕业阈值（次数）',
-              [React.createElement('input', { key: 'i', className: 'ag-set-input ag-set-input-num', type: 'number', min: 1, value: graduationThreshold, onChange: function (e) { setGraduationThreshold(e.target.value) } }),
-               React.createElement('button', { key: 'b', type: 'button', className: 'ag-set-btn ag-btn-xs', disabled: busy, onClick: function () { api({ op: 'set', kind: 'graduationThreshold', value: Number(graduationThreshold) }) } }, '保存')],
-              '同类操作人工确认次数'),
-            field('毕业会话数',
-              [React.createElement('input', { key: 'i', className: 'ag-set-input ag-set-input-num', type: 'number', min: 1, value: graduationSessions, onChange: function (e) { setGraduationSessions(e.target.value) } }),
-               React.createElement('button', { key: 'b', type: 'button', className: 'ag-set-btn ag-btn-xs', disabled: busy, onClick: function () { api({ op: 'set', kind: 'graduationSessions', value: Number(graduationSessions) }) } }, '保存')],
-              '毕业需要的不同会话数'),
-            field('自学习阈值（次数）',
-              [React.createElement('input', { key: 'i', className: 'ag-set-input ag-set-input-num', type: 'number', min: 1, value: selfLearnThreshold, onChange: function (e) { setSelfLearnThreshold(e.target.value) } }),
-               React.createElement('button', { key: 'b', type: 'button', className: 'ag-set-btn ag-btn-xs', disabled: busy, onClick: function () { api({ op: 'set', kind: 'selfLearnThreshold', value: Number(selfLearnThreshold) }) } }, '保存')],
-              '累计 SAFE 判定次数'),
-            field('自学习会话数',
-              [React.createElement('input', { key: 'i', className: 'ag-set-input ag-set-input-num', type: 'number', min: 1, value: selfLearnSessions, onChange: function (e) { setSelfLearnSessions(e.target.value) } }),
-               React.createElement('button', { key: 'b', type: 'button', className: 'ag-set-btn ag-btn-xs', disabled: busy, onClick: function () { api({ op: 'set', kind: 'selfLearnSessions', value: Number(selfLearnSessions) }) } }, '保存')],
-              '自学习需要的不同会话数'),
-            field('快筛模型（可选）',
-              [React.createElement('input', { key: 'p', className: 'ag-set-input', style: { width: 110 }, placeholder: 'provider', value: stage1Provider, onChange: function (e) { setStage1Provider(e.target.value) } }),
-               React.createElement('input', { key: 'm', className: 'ag-set-input', style: { width: 130 }, placeholder: 'model', value: stage1Model, onChange: function (e) { setStage1Model(e.target.value) } }),
-               React.createElement('button', { key: 'b', type: 'button', className: 'ag-set-btn ag-btn-xs', disabled: busy, onClick: function () { api({ op: 'set', kind: 'stage1Provider', value: stage1Provider }); api({ op: 'set', kind: 'stage1Model', value: stage1Model }) } }, '保存')],
-              '两段式开启时生效；留空用默认模型'),
-          ),
-        ),
-
-        // ---- 规则库（⑥ 统一管理） ----
+        // ---- 规则库（⑤ 统一管理） ----
         React.createElement('div', { className: 'ag-set-card' + (collapsedCards.library ? ' ag-set-collapsed' : ''), id: idPrefix + 'library' },
           React.createElement('div', { className: 'ag-set-card-head', role: 'button', tabIndex: 0, 'aria-expanded': !collapsedCards.library },
             React.createElement('div', { className: 'ag-set-card-title' },
-              React.createElement('span', { className: 'ag-set-stage' }, '⑥ 规则库'),
-              '统一管理 · 白名单 / 永久人工 / 信任目录 / 毕业进度'),
+              React.createElement('span', { className: 'ag-set-stage' }, '⑤ 规则库'),
+              '统一管理 · 白名单 / 永久人工 / 信任目录'),
             React.createElement('p', { className: 'ag-set-card-sub' },
               '查看所有生效规则的来源、命中与状态；支持搜索、启停、删除、导出与证据。')),
           React.createElement('div', { className: 'ag-set-toolbar' },
             React.createElement('div', { className: 'ag-set-seg' },
-              [['allow', '白名单', (cfg.allowRules || []).length], ['deny', '永久人工', (cfg.denyRules || []).length], ['trust', '信任目录', (cfg.trustRoots || []).length + (cfg.projectTrust || []).length], ['graduation', '毕业进度', (snapshot.graduation || []).length]].map(function (tab) {
+              [['allow', '白名单', (cfg.allowRules || []).length], ['deny', '永久人工', (cfg.denyRules || []).length], ['trust', '信任目录', (cfg.trustRoots || []).length + (cfg.projectTrust || []).length]].map(function (tab) {
                 return React.createElement('button', {
                   type: 'button', key: tab[0],
                   className: 'ag-set-seg-btn' + (libTab === tab[0] ? ' ag-set-seg-active' : ''),
@@ -2173,13 +1995,7 @@ window.__ModuleLoader__.load({
                   React.createElement('div', { className: 'ag-set-card-sub' }, '项目信任：只放行该目录内的 edit/write 和已识别的 test/build 命令；push、网络、删除仍需人工。'),
                   projectAddRow, projectList))
             }
-            const gs = (snapshot.graduation || []).filter(function (g) { return hit(g.signature + ' ' + (g.tool || '') + ' ' + (g.mode || '')) })
-            if (gs.length === 0) return empty('没有匹配的毕业进度')
-            return React.createElement('div', { className: 'ag-set-list' }, gs.map(function (g, idx) {
-              return ruleItem('lib-g-' + idx, String(g.signature).split('|').slice(2).join('|'), '',
-                [React.createElement('span', { key: 'm', className: 'ag-set-item-meta' }, (g.tool || '') + ' · ' + (g.mode || '任意') + ' · 已确认 ' + g.count + ' 次 · ' + g.sessions + ' 个会话')],
-                [React.createElement('button', { key: 'd', type: 'button', className: 'ag-set-item-del ag-icon-btn', title: '清除该学习进度', 'aria-label': '清除学习进度', onClick: function () { api({ op: 'remove', kind: 'graduation', value: g.signature }) } }, '✕')])
-            }))
+            return null
           })(),
         ),
 
