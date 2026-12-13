@@ -31,7 +31,7 @@
  *   $DSH_HOME/auto-approve/events.jsonl    审批事件（记录页）
  *   $DSH_HOME/auto-approve/snapshots/      自动放行前的文件快照（可撤销）
  */
-import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync, realpathSync, renameSync, openSync, readSync, closeSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync, realpathSync, renameSync, openSync, readSync, closeSync, chmodSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, basename, dirname, isAbsolute, sep } from 'node:path'
 
@@ -43,34 +43,79 @@ const AUDIT_PATH = join(DATA_DIR, 'audit.log')
 const EVENTS_PATH = join(DATA_DIR, 'events.jsonl')
 
 // ---- 请求准入：插件路由不经过宿主 /api 传输，必须自行校验来源与浏览器会话 ----
-// 强制复用宿主 connection 服务（Host/Origin 围栏 + 浏览器签名 cookie）。
-// 服务缺失或判定抛错时拒绝服务（fail-closed）：宁可面板不可用，也不降级成裸放行。
-let warnedMissingConnection = false
+// DSH 0.2 的 connection 暴露 requestRejection(req)；0.3 起改为 admit(request)（PeerAdmission）。
+// 两者都要支持；宿主两者都没有（或读取服务抛错）时才回落到与宿主一致的 loopback-only 围栏，
+// 绝不能因为缺服务就直接放行，也不能因为缺某个旧方法就把面板打成 503（0.9.2 的回归）。
+const LOOPBACK_IPV4 = /^127(?:\.\d{1,3}){3}$/
+function parseAuthority(value) {
+  if (typeof value !== 'string' || value === '') return undefined
+  try { return new URL('http://' + value) } catch { return undefined }
+}
+function isLoopbackAuthority(authority) {
+  const name = authority.hostname
+  if (name === 'localhost' || name === '[::1]') return true
+  return LOOPBACK_IPV4.test(name) && name.split('.').every((part) => Number(part) <= 255)
+}
+let warnedConnectionFallback = false
 function connectionAdmission(api, req) {
   let connection
   try {
     connection = api && typeof api.get === 'function' ? api.get('connection') : undefined
   } catch (error) {
-    console.warn(`[${NAME}] 读取 connection 服务失败，拒绝请求`, error)
-    return { rejection: 503 }
+    // 服务读取本身失败 = 宿主异常：宁可拒绝（500），也不降级成裸放行
+    console.warn(`[${NAME}] 读取 connection 服务失败，拒绝该请求`, error)
+    return { applied: true, rejection: 500 }
   }
-  if (!connection || typeof connection.requestRejection !== 'function') {
-    if (!warnedMissingConnection) {
-      warnedMissingConnection = true
-      console.warn(`[${NAME}] connection 服务不可用，插件接口拒绝服务（503）`)
+  if (!connection) return { applied: false }
+  if (typeof connection.requestRejection === 'function') {
+    // DSH 0.2 契约
+    try {
+      const rejection = connection.requestRejection(req)
+      return { applied: true, rejection: typeof rejection === 'number' ? rejection : undefined }
+    } catch (error) {
+      console.warn(`[${NAME}] connection.requestRejection 抛出异常，拒绝该请求`, error)
+      return { applied: true, rejection: 500 }
     }
-    return { rejection: 503 }
   }
-  try {
-    const rejection = connection.requestRejection(req)
-    return { rejection: typeof rejection === 'number' ? rejection : undefined }
-  } catch (error) {
-    console.warn(`[${NAME}] connection.requestRejection 抛出异常，拒绝该请求`, error)
-    return { rejection: 500 }
+  if (typeof connection.admit === 'function') {
+    // DSH 0.3+ 契约：admit 复用 Host/Origin 校验 + 已注册的凭据校验器（浏览器会话 cookie）
+    try {
+      const admission = connection.admit({
+        headers: (req && req.headers) || {},
+        method: req && req.method,
+        url: req && req.url,
+        socket: req && req.socket ? { destroyed: req.socket.destroyed === true } : undefined,
+      })
+      if (admission && typeof admission.rejection === 'number') return { applied: true, rejection: admission.rejection }
+      if (admission && admission.peer) return { applied: true, rejection: undefined }
+      // 既没有 rejection 也没有 peer：视为未准入
+      return { applied: true, rejection: 503 }
+    } catch (error) {
+      console.warn(`[${NAME}] connection.admit 抛出异常，拒绝该请求`, error)
+      return { applied: true, rejection: 500 }
+    }
   }
+  return { applied: false }
 }
 function requestAdmission(api, req) {
-  return connectionAdmission(api, req).rejection
+  const headers = (req && req.headers) || {}
+  const deployment = connectionAdmission(api, req)
+  if (deployment.applied) return deployment.rejection
+  // 宿主没有可用的准入 API：回落本地 loopback 围栏（与宿主 --trusted-host 默认策略一致）
+  if (!warnedConnectionFallback) {
+    warnedConnectionFallback = true
+    console.warn(`[${NAME}] connection 无准入 API，回落本地 loopback 围栏`)
+  }
+  const hostUrl = parseAuthority(headers.host)
+  if (hostUrl === undefined || !isLoopbackAuthority(hostUrl)) return 403
+  if (headers['sec-fetch-site'] === 'cross-site') return 403
+  const origin = headers.origin
+  if (origin !== undefined) {
+    let originUrl
+    try { originUrl = new URL(origin) } catch { return 403 }
+    if (originUrl.host !== hostUrl.host) return 403
+  }
+  return undefined
 }
 // 所有插件路由统一经此注册：先过准入，再交给业务 handler。
 function guardRoute(api, registration) {
@@ -106,16 +151,17 @@ function readAllEvents() {
   // 轮转/截断/被替换：整个重读
   if (st.ino !== eventsCache.ino || st.size < eventsCache.size) {
     eventsCache = { ino: st.ino, size: 0, events: [], carry: '' }
+    eventsCacheTruncated = false
   }
   const start = eventsCache.size
   let chunk = ''
+  let read = 0
   try {
     const fd = openSync(EVENTS_PATH, 'r')
     try {
       const len = st.size - start
       if (len > 0) {
         const buf = Buffer.allocUnsafe(len)
-        let read = 0
         while (read < len) {
           const n = readSync(fd, buf, read, len - read, start + read)
           if (n <= 0) break
@@ -138,31 +184,22 @@ function readAllEvents() {
     merged = merged.slice(-EVENTS_CACHE_MAX)
     eventsCacheTruncated = true
   }
-  eventsCache = { ino: st.ino, size: st.size, events: merged, carry }
+  // size 只推进到「本次真正读到的字节」：短读（并发截断/竞争）时不把未读区间标记为已消费。
+  // 末尾残行由 carry 保存，下次从 size（残行之后）继续读，不会重复解析也不会丢事件。
+  eventsCache = { ino: st.ino, size: Math.max(start, start + read), events: merged, carry }
   return merged
 }
 
-// 从工具入参里提取绝对路径（remember 的 edit/write 规则指纹）
+// 该事件是否已能被某条 allowRule 命中（供界面按钮还原「已记住」状态）。
+// 复用 matchRule 的唯一判定逻辑，避免「记住」与「命中」两套规则口径漂移；
+// 只考虑带确定性约束（tool/contains/commandPattern/signature）的规则，内置 mode 级默认规则不算「记住」。
 function isRemembered(ev) {
-  const rules = config.allowRules || []
-  for (const r of rules) {
-    if (!r || r.disabled === true) continue
-    if (r.tool && r.tool !== ev.tool) continue
-    if ((r.mode || '') !== (ev.mode || '')) continue
-    if (r.commandPattern) {
-      if (String(r.commandPattern) === String(ev.commandPattern || '')) return true
-      continue
-    }
-    if (r.argsContains && r.contains) {
-      if (String(ev.args || '').toLowerCase().includes(String(r.contains).toLowerCase())) return true
-      continue
-    }
-    if (r.contains) {
-      const fp = rememberFingerprint(ev.justification || ev.reason || '')
-      if (fp && String(r.contains) === fp) return true
-    }
-  }
-  return false
+  if (!ev || !ev.tool) return false
+  const commandCtx = ev.commandPattern ? { pattern: String(ev.commandPattern), cwd: String(ev.cwd || '') } : null
+  const targetPaths = ev.targetPath ? [String(ev.targetPath)] : []
+  const candidates = (config.allowRules || []).filter((r) => r && r.disabled !== true &&
+    (r.tool || r.contains || r.commandPattern || r.signature))
+  return Boolean(matchRule(candidates, ev.tool, ev.mode, undefined, ev.justification, commandCtx, { targetPaths, argsText: ev.args }))
 }
 const SNAPSHOTS_DIR = join(DATA_DIR, 'snapshots')
 // 插件运行在哪个 profile，就写到哪个 profile 的补丁层。Desktop 的 profile 是
@@ -190,6 +227,10 @@ const PROFILE_NAME = process.env.DSH_PROFILE || basename(PROFILE_DIR)
 // 快照限制：单文件 ≤256KB、每事件 ≤5 个文件
 const SNAPSHOT_MAX_BYTES = 256 * 1024
 const SNAPSHOT_MAX_FILES = 5
+const SNAPSHOT_TTL_MS = 14 * 24 * 60 * 60 * 1000
+const SNAPSHOT_FILE_MODE = 0o600
+// 命中即不落盘：凭据/密钥类文件即使被当作目标写，也不应复制进快照目录
+const SENSITIVE_PATH_RE = /(^|\/)(\.env(\.[^/]+)?|\.netrc|\.npmrc|\.pypirc|credentials(\.json)?|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|.*\.(pem|key|p12|pfx|keystore))$|(^|\/)\.ssh(\/|$)|(^|\/)\.aws(\/|$)|(^|\/)\.gnupg(\/|$)/i
 
 /** 按 cwd 聚合审批事件（只统计已落地的结果；历史无 cwd 的事件归入“未知目录”） */
 function aggregateProjectStats(events) {
@@ -277,27 +318,51 @@ function resolveAbsPath(p, baseDir) {
   return join(candidates[0] || process.cwd(), s)
 }
 
-/** 保存事件涉及文件的快照（审批时 = 改动前内容） */
+/** 清理过期快照（TTL）：避免 snapshots/ 无限增长 */
+function cleanupExpiredSnapshots() {
+  let names = []
+  try { names = readdirSync(SNAPSHOTS_DIR) } catch { return }
+  const now = Date.now()
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const abs = join(SNAPSHOTS_DIR, name)
+    try {
+      if (now - statSync(abs).mtimeMs > SNAPSHOT_TTL_MS) rmSync(abs, { force: true })
+    } catch { /* 单条清理失败不影响流程 */ }
+  }
+}
+
+/** 保存事件涉及文件的快照（审批时 = 改动前内容）。
+ *  只接受结构化目标路径；只快照会话工作区内、非敏感的文件，且目录 0700 / 文件 0600。
+ */
 function saveEventSnapshots(eventId, files, baseDir, sessionId) {
   const list = files || []
   if (list.length === 0) return
+  const cwdUsed = (typeof baseDir === 'string' && baseDir) ? baseDir : ''
+  const realCwd = cwdUsed ? realPathForCheck(cwdUsed) : ''
   const snapshots = []
   const seen = new Set()
   for (const f of list) {
     if (snapshots.length >= SNAPSHOT_MAX_FILES) break
-    const abs = resolveAbsPath(f, baseDir)
+    const abs = resolveAbsPath(f, cwdUsed)
     if (seen.has(abs)) continue
     seen.add(abs)
+    // 快照只用于「回补会话内改动」，会话外的文件（含凭据目录）一律不复制
+    if (!realCwd || !isPathWithin(realPathForCheck(abs), realCwd)) continue
+    if (SENSITIVE_PATH_RE.test(abs)) continue
     const content = readSnapshotFile(abs)
     if (content === null) continue
     snapshots.push({ path: abs, content, ts: new Date().toISOString() })
   }
   if (snapshots.length === 0) return
-  const cwdUsed = (typeof baseDir === 'string' && baseDir) ? baseDir : process.cwd()
   try {
     ensureDataDir()
-    mkdirSync(SNAPSHOTS_DIR, { recursive: true })
-    writeFileSync(join(SNAPSHOTS_DIR, String(eventId) + '.json'), JSON.stringify({ eventId, sessionId: String(sessionId || ''), cwd: cwdUsed, snapshots }, null, 2), 'utf8')
+    mkdirSync(SNAPSHOTS_DIR, { recursive: true, mode: 0o700 })
+    try { chmodSync(SNAPSHOTS_DIR, 0o700) } catch { /* 已有目录：尽力收紧 */ }
+    cleanupExpiredSnapshots()
+    const target = join(SNAPSHOTS_DIR, String(eventId) + '.json')
+    writeFileSync(target, JSON.stringify({ eventId, sessionId: String(sessionId || ''), cwd: cwdUsed || process.cwd(), snapshots }, null, 2), { encoding: 'utf8', mode: SNAPSHOT_FILE_MODE })
+    try { chmodSync(target, SNAPSHOT_FILE_MODE) } catch { /* 已存在则改权限 */ }
   } catch (error) {
     console.error(`[${NAME}] 保存快照失败`, error)
   }
@@ -416,37 +481,18 @@ const FULL_PERMISSION_BLOCK = `
         approval: never
 `
 
-// 自动放行事件序号（进程内递增，重启后从现有文件恢复，避免与历史重复）
+// 自动放行事件序号（进程内递增，重启后从现有文件恢复，避免与历史重复）。
+// 惰性初始化：模块加载阶段不再同步全量读取 events.jsonl（数 MB 会拖慢宿主启动）。
 let eventSeq = 0
-try {
-  const existing = readFileSync(EVENTS_PATH, 'utf8')
-  for (const line of existing.split('\n')) {
-    if (!line.trim()) continue
-    try {
-      const ev = JSON.parse(line)
+let eventSeqLoaded = false
+function loadEventSeqOnce() {
+  if (eventSeqLoaded) return
+  eventSeqLoaded = true
+  try {
+    for (const ev of readAllEvents()) {
       if (Number.isInteger(ev.id) && ev.id > eventSeq) eventSeq = ev.id
-    } catch { /* 跳过坏行 */ }
-  }
-} catch { /* 文件不存在：从 0 开始 */ }
-
-/** 从 justification 提取涉及的文件/路径（供审查界面展示） */
-function extractFiles(text) {
-  const s = String(text || '')
-  const found = []
-  const seen = new Set()
-  const add = (v) => {
-    const seg = v.replace(/[，。；、,.;:：\s]+$/g, '').trim()
-    if (seg.length < 3 || seg.length > 120) return
-    // 按文件名（basename）去重：同一文件的绝对/相对/裸名只保留最先出现的完整形式（快照解析用）
-    const base = String(seg).split('/').pop()
-    if (!base || base.length < 2) return
-    if (seen.has(base)) return
-    seen.add(base)
-    found.push(seg)
-  }
-  for (const m of s.matchAll(/(?:~\/|\/|\.\/)?[\w@.-]+\/[\w@.\/-]+/g)) add(m[0])
-  for (const m of s.matchAll(/[\w@.-]+\.(?:md|js|json|ya?ml|env|txt|py|ts|css|html|log|mjs|cjs)/gi)) add(m[0])
-  return found.slice(0, 8)
+    }
+  } catch { /* 文件不存在：从 0 开始 */ }
 }
 
 /**
@@ -456,8 +502,13 @@ function extractFiles(text) {
  * guard-candidate / learningCount 等历史字段仅存在于旧事件文件，v0.9.0 起不再产生。
  */
 function recordApprovalEvent(sessionId, toolName, mode, reason, justification, verdict, opts) {
+  loadEventSeqOnce()
   eventSeq += 1
   const o = opts || {}
+  // 快照/展示只认结构化目标路径（工具入参的 path/file_path/files 等），绝不从 justification 文本里猜路径：
+  // 否则模型自述中出现 ~/.ssh/id_rsa，宿主就会替它读取并复制到快照目录（沙箱读边界的带外绕过）。
+  const baseCwd = (o.cwd ? String(o.cwd) : '') || (o.baseDir ? String(o.baseDir) : '')
+  const targetArgs = o.args ? structuredTargetPaths(o.args) : []
   const ev = {
     id: eventSeq,
     ts: new Date().toISOString(),
@@ -467,7 +518,7 @@ function recordApprovalEvent(sessionId, toolName, mode, reason, justification, v
     reason: String(reason || '').slice(0, 600),
     justification: String(justification || '').slice(0, 400),
     verdict: String(verdict || 'auto'),
-    files: extractFiles(justification)
+    files: targetArgs.map((p) => resolveAbsPath(p, baseCwd)).slice(0, 8)
   }
   // 只读命令没有写文件，不生成改动前快照（即使 reason 里出现了路径）
   if (o.readOnly) ev.files = []
@@ -490,6 +541,7 @@ function recordApprovalEvent(sessionId, toolName, mode, reason, justification, v
   if (o.path) ev.path = o.path
   try {
     ensureDataDir()
+    rotateEventsIfNeeded()
     appendFileSync(EVENTS_PATH, JSON.stringify(ev) + '\n', 'utf8')
     // 自动放行且涉及文件 → 保存改动前快照（审批发生在写入前，此刻文件仍是旧内容）
     if (ev.kind === 'auto' && ev.files && ev.files.length > 0) {
@@ -546,6 +598,8 @@ function getRulesSnapshot() {
   reloadConfig()
   return {
     warnings: scanOverbroadRules(),
+    degraded: configDegraded === true,
+    degradedReason: configDegradedReason,
     config: {
       version: config.version || 3,
       denyKeywords: config.denyKeywords || [],
@@ -553,6 +607,7 @@ function getRulesSnapshot() {
       denyRules: (config.denyRules || []).map((r) => decorateRule(r, 'denyRules')),
       hardCategories: config.hardCategories || [],
       judgeTimeoutMs: config.judgeTimeoutMs || 20000,
+      judgeModel: judgeModelConfig(),
       trustRoots: Array.isArray(config.trustRoots) ? config.trustRoots : [],
       projectTrust: Array.isArray(config.projectTrust) ? config.projectTrust : [],
       shadow: config.shadow === true,
@@ -569,58 +624,102 @@ function getRulesSnapshot() {
   }
 }
 
+/** 真正判断 presets 块里是否已有 auto-approve 条目（避免注释/正文里出现同名字符串就误判已配置） */
+function presetConfigured(text) {
+  const lines = String(text || '').split('\n')
+  let presetsIndent = -1
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    const indent = line.length - line.trimStart().length
+    if (/^presets:\s*$/.test(trimmed)) { presetsIndent = indent; continue }
+    if (presetsIndent >= 0 && /^auto-approve:\s*$/.test(trimmed) && indent > presetsIndent) return true
+  }
+  return false
+}
+
+/** 原子写文本文件（临时文件 + rename），供 profile 补丁这类“写坏就起不来”的文件使用 */
+function writeTextAtomic(path, content) {
+  const tmp = `${path}.tmp-${process.pid}-${Date.now().toString(36)}`
+  try {
+    writeFileSync(tmp, content, 'utf8')
+    renameSync(tmp, path)
+    return true
+  } catch (error) {
+    try { rmSync(tmp, { force: true }) } catch { /* 清掉半成品 */ }
+    throw error
+  }
+}
+
 /** 检查权限预设是否已配置（供设置页初始化卡片） */
 function getSetupState() {
   try {
     const text = readFileSync(PROFILE_PATCH_PATH, 'utf8')
-    return { configured: text.includes('auto-approve:'), patchPath: PROFILE_PATCH_PATH, profile: PROFILE_NAME }
+    return { configured: presetConfigured(text), patchPath: PROFILE_PATCH_PATH, profile: PROFILE_NAME }
   } catch (e) {
     return { configured: false, patchPath: PROFILE_PATCH_PATH, profile: PROFILE_NAME, error: String((e && e.message) || e) }
   }
 }
 
-/** 一键初始化：在 cordis.patch.yml 中写入 auto-approve 权限预设（文本级操作，保留注释格式） */
+/** 一键初始化：在 cordis.patch.yml 中写入 auto-approve 权限预设（文本级操作，保留注释格式）。
+ *  这个文件写坏会导致整个 profile 启动失败，因此：先备份 → 临时文件+rename → 写后回读校验。
+ */
 function ensureAutoApprovePreset() {
+  let original = null
   try {
-    const text = readFileSync(PROFILE_PATCH_PATH, 'utf8')
-    if (text.includes('auto-approve:')) return { ok: true, status: 'already', needRestart: false }
+    original = readFileSync(PROFILE_PATCH_PATH, 'utf8')
+    if (presetConfigured(original)) return { ok: true, status: 'already', needRestart: false }
 
-    const lines = text.split('\n')
+    const lines = original.split('\n')
     let permIdx = -1
     for (let i = 0; i < lines.length; i++) {
       if (/^- id:\s*permission\s*$/.test(lines[i])) { permIdx = i; break }
     }
 
+    let next
+    let status
     if (permIdx === -1) {
       // 无 permission 条目：追加完整预设块
-      const next = text.replace(/\s*$/, '') + FULL_PERMISSION_BLOCK + AUTO_APPROVE_PRESET_YAML
-      writeFileSync(PROFILE_PATCH_PATH, next, 'utf8')
-      return { ok: true, status: 'added-entry', needRestart: true }
+      next = original.replace(/\s*$/, '') + FULL_PERMISSION_BLOCK + AUTO_APPROVE_PRESET_YAML
+      status = 'added-entry'
+    } else {
+      // 有 permission 条目：在其 presets 块末尾插入 auto-approve
+      let presetsIdx = -1
+      for (let i = permIdx; i < lines.length; i++) {
+        if (/^ {4}presets:\s*$/.test(lines[i])) { presetsIdx = i; break }
+        if (i > permIdx && /^- /.test(lines[i]) && !/^ {2,}- /.test(lines[i])) break // 下一个顶层条目
+      }
+      if (presetsIdx === -1) {
+        return { ok: false, status: 'no-presets-key', needRestart: false, error: 'permission 条目缺少 presets 键，请手动添加' }
+      }
+      let insertAt = presetsIdx
+      for (let i = presetsIdx + 1; i < lines.length; i++) {
+        const line = lines[i]
+        if (/^ {6}\S/.test(line) || /^ {8}\S/.test(line)) { insertAt = i; continue }
+        if (/^ {0,4}\S/.test(line) && !/^ {6,}\S/.test(line)) break // 缩进 <6 的非空行 = 离开 presets 区
+        if (/^\s*$/.test(line)) continue
+      }
+      lines.splice(insertAt + 1, 0, AUTO_APPROVE_PRESET_YAML.replace(/\n$/, ''))
+      next = lines.join('\n')
+      status = 'added-preset'
     }
 
-    // 有 permission 条目：在其 presets 块末尾插入 auto-approve
-    // presets 子项缩进 6；找到 presets: 后的最后一个缩进 ≥6 的连续行，在其后插入
-    let presetsIdx = -1
-    for (let i = permIdx; i < lines.length; i++) {
-      if (/^ {4}presets:\s*$/.test(lines[i])) { presetsIdx = i; break }
-      if (i > permIdx && /^- /.test(lines[i]) && !/^ {2,}- /.test(lines[i])) break // 下一个顶层条目
+    // 备份 + 原子写 + 回读校验（YAML 无法在此完整解析，至少确认预设结构与 presets 仍在）
+    const backup = `${PROFILE_PATCH_PATH}.bak-${new Date().toISOString().replace(/[:.]/g, '-')}`
+    writeTextAtomic(backup, original)
+    writeTextAtomic(PROFILE_PATCH_PATH, next)
+    const written = readFileSync(PROFILE_PATCH_PATH, 'utf8')
+    if (!presetConfigured(written) || !written.includes('presets:')) {
+      // 校验失败：回滚到备份，避免把 profile 写坏
+      writeTextAtomic(PROFILE_PATCH_PATH, original)
+      return { ok: false, status: 'verify-failed', needRestart: false, error: '写入后校验失败，已回滚', backup }
     }
-    if (presetsIdx === -1) {
-      // permission 条目存在但没有 presets 键：在 config 下补 presets（简化处理）
-      return { ok: false, status: 'no-presets-key', needRestart: false, error: 'permission 条目缺少 presets 键，请手动添加' }
-    }
-    // 从 presetsIdx 往下找最后一个 presets 子项行（缩进 6 且非注释空行），直到顶层条目/文件尾
-    let insertAt = presetsIdx
-    for (let i = presetsIdx + 1; i < lines.length; i++) {
-      const line = lines[i]
-      if (/^ {6}\S/.test(line) || /^ {8}\S/.test(line)) { insertAt = i; continue }
-      if (/^ {0,4}\S/.test(line) && !/^ {6,}\S/.test(line)) break // 缩进 <6 的非空行 = 离开 presets 区
-      if (/^\s*$/.test(line)) continue
-    }
-    lines.splice(insertAt + 1, 0, AUTO_APPROVE_PRESET_YAML.replace(/\n$/, ''))
-    writeFileSync(PROFILE_PATCH_PATH, lines.join('\n'), 'utf8')
-    return { ok: true, status: 'added-preset', needRestart: true }
+    return { ok: true, status, needRestart: true, backup }
   } catch (e) {
+    // 任何异常：尽力把原文件写回
+    if (original !== null) {
+      try { writeTextAtomic(PROFILE_PATCH_PATH, original) } catch { /* 回滚失败只能报告 */ }
+    }
     return { ok: false, status: 'error', needRestart: false, error: String((e && e.message) || e) }
   }
 }
@@ -635,7 +734,7 @@ function applyRuleOp(op, kind, value) {
     const n = Number(value)
     if (!Number.isFinite(n) || n <= 0) return { ok: false, error: '无效数值' }
     config[kind] = n
-    saveJson(ALLOWLIST_PATH, config)
+    if (!saveConfig()) return { ok: false, error: '写入配置失败（磁盘或权限）' }
     audit(`CONFIG  ${kind} → ${n}`)
     return { ok: true, set: true, value: n }
   }
@@ -643,15 +742,34 @@ function applyRuleOp(op, kind, value) {
   if (kind === 'onboarded') {
     if (op !== 'set') return { ok: false, error: 'onboarded 使用 set 操作' }
     config.onboarded = value === true
-    saveJson(ALLOWLIST_PATH, config)
+    if (!saveConfig()) return { ok: false, error: '写入配置失败（磁盘或权限）' }
     return { ok: true, set: true, value: config.onboarded }
   }
   if (kind === 'shadow') {
     if (op !== 'set') return { ok: false, error: 'shadow 使用 set 操作' }
     config.shadow = value === true
-    saveJson(ALLOWLIST_PATH, config)
+    if (!saveConfig()) return { ok: false, error: '写入配置失败（磁盘或权限）' }
     audit(`CONFIG  shadow → ${config.shadow}`)
     return { ok: true, set: true, value: config.shadow }
+  }
+  if (kind === 'judgeModel') {
+    if (op === 'set') {
+      const v = value && typeof value === 'object' ? value : {}
+      const provider = String(v.provider || '').trim()
+      const model = String(v.model || '').trim()
+      if (!provider || !model) return { ok: false, error: 'judgeModel 需要 provider 与 model' }
+      config.judgeModel = { provider, model }
+      if (!saveConfig()) { delete config.judgeModel; return { ok: false, error: '写入配置失败（磁盘或权限）' } }
+      audit(`CONFIG  judgeModel → ${provider}/${model}`)
+      return { ok: true, set: true, value: config.judgeModel }
+    }
+    if (op === 'remove') {
+      delete config.judgeModel
+      if (!saveConfig()) return { ok: false, error: '写入配置失败（磁盘或权限）' }
+      audit(`CONFIG  judgeModel → 默认（跟随会话默认模型）`)
+      return { ok: true, set: true, value: null }
+    }
+    return { ok: false, error: 'judgeModel 使用 set 或 remove 操作' }
   }
   const list = config[kind]
   if (!Array.isArray(list)) return { ok: false, error: `未知规则类型: ${kind}` }
@@ -676,7 +794,7 @@ function applyRuleOp(op, kind, value) {
     const invalid = validateRuleEdit(next, kind, previous)
     if (invalid) return { ok: false, error: invalid }
     list[idx] = next
-    saveJson(ALLOWLIST_PATH, config)
+    if (!saveConfig()) return { ok: false, error: '写入配置失败（磁盘或权限）' }
     audit(`CONFIG  ${kind} set ${id} → ${JSON.stringify(next)}`)
     return { ok: true, updated: true, id: ruleStableId(next, kind) }
   }
@@ -697,7 +815,7 @@ function applyRuleOp(op, kind, value) {
       found++
     }
     if (!found) return { ok: false, error: '未找到匹配的规则' }
-    saveJson(ALLOWLIST_PATH, config)
+    if (!saveConfig()) return { ok: false, error: '写入配置失败（磁盘或权限）' }
     audit(`CONFIG  ${kind} toggle count=${found}`)
     return { ok: true, toggled: true, count: found }
   }
@@ -731,7 +849,7 @@ function applyRuleOp(op, kind, value) {
         audit(`CONFIG  ${kind} + ${JSON.stringify(value)}`)
       }
     }
-    saveJson(ALLOWLIST_PATH, config)
+    if (!saveConfig()) return { ok: false, error: '写入配置失败（磁盘或权限）' }
     return { ok: true, added: true }
   }
 
@@ -751,7 +869,7 @@ function applyRuleOp(op, kind, value) {
       if (list.length !== before) audit(`CONFIG  ${kind} - ${JSON.stringify(v)}`)
     }
     if (list.length === before) return { ok: false, error: '未找到匹配的规则' }
-    saveJson(ALLOWLIST_PATH, config)
+    if (!saveConfig()) return { ok: false, error: '写入配置失败（磁盘或权限）' }
     return { ok: true, removed: true }
   }
 
@@ -788,7 +906,11 @@ const SYSTEM_PROMPT = [
 ].join('\n')
 
 function ensureDataDir() {
-  try { mkdirSync(DATA_DIR, { recursive: true }) } catch { /* 目录创建失败不影响主流程 */ }
+  try {
+    mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 })
+    // 旧版本创建的目录可能是 0755；配置/事件/快照都含敏感信息，尽力收紧（失败不阻塞）
+    try { chmodSync(DATA_DIR, 0o700) } catch { /* 非属主等情况忽略 */ }
+  } catch { /* 目录创建失败不影响主流程 */ }
 }
 
 function loadJson(path, fallback) {
@@ -801,14 +923,21 @@ function loadJson(path, fallback) {
   }
 }
 
+/** 原子写：临时文件 + rename；返回 false 表示写盘失败（调用方必须报错，不能假装成功） */
 function saveJson(path, data) {
+  const tmp = `${path}.tmp-${process.pid}-${Date.now().toString(36)}`
   try {
     ensureDataDir()
-    writeFileSync(path, JSON.stringify(data, null, 2) + '\n', 'utf8')
+    writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 })
+    renameSync(tmp, path)
+    return true
   } catch (error) {
     console.error(`[${NAME}] 写入 ${path} 失败`, error)
+    try { rmSync(tmp, { force: true }) } catch { /* 清掉半成品 */ }
+    return false
   }
 }
+function saveConfig() { return saveJson(ALLOWLIST_PATH, config) }
 
 const AUDIT_MAX_BYTES = 10 * 1024 * 1024
 const AUDIT_KEEP = 3
@@ -831,26 +960,73 @@ function audit(line) {
   } catch { /* 审计失败不影响主流程 */ }
 }
 
-// 首次加载时初始化配置文件；旧版（v1）自动补齐 v3 字段
+// events.jsonl 同样只增不减：超过阈值按时间戳轮转，保留最近几个文件（缓存检测到 inode 变化会全量重读）
+const EVENTS_MAX_BYTES = 20 * 1024 * 1024
+const EVENTS_KEEP = 3
+function rotateEventsIfNeeded() {
+  let size = 0
+  try { size = statSync(EVENTS_PATH).size } catch { return }
+  if (size < EVENTS_MAX_BYTES) return
+  try {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    renameSync(EVENTS_PATH, `${EVENTS_PATH}.${stamp}`)
+    const old = readdirSync(DATA_DIR).filter((f) => f.startsWith('events.jsonl.')).sort()
+    for (const f of old.slice(0, Math.max(0, old.length - EVENTS_KEEP))) {
+      try { rmSync(join(DATA_DIR, f), { force: true }) } catch { /* 忽略 */ }
+    }
+    audit(`EVENTS  轮转 events.jsonl → events.jsonl.${stamp}`)
+  } catch { /* 轮转失败不阻塞事件写入 */ }
+}
+
+// 配置字段校验：数组字段必须是数组（旧代码对 `denyKeywords: ""` / `{}` 会原样保留，
+// 使 DENY 层静默失效）；空 denyKeywords 视为配置错误回退默认并告警，而不是悄悄关掉 DENY。
+const ARRAY_CONFIG_FIELDS = ['denyKeywords', 'allowRules', 'denyRules', 'hardCategories', 'trustRoots', 'projectTrust']
+/** 可选判定模型配置（allowlist.json 的 judgeModel）；未配置时返回 null */
+function judgeModelConfig() {
+  const jm = config && config.judgeModel
+  if (jm && typeof jm === 'object' && typeof jm.provider === 'string' && typeof jm.model === 'string' && jm.provider && jm.model) {
+    return { provider: jm.provider, model: jm.model }
+  }
+  return null
+}
+
 function normalizeConfig(raw) {
   const cfg = raw && typeof raw === 'object' ? raw : {}
-  cfg.denyKeywords = cfg.denyKeywords || DEFAULT_DENY_KEYWORDS
-  cfg.allowRules = (cfg.allowRules || DEFAULT_ALLOW_RULES).map((rule) => decorateRule(rule, 'allowRules'))
-  cfg.denyRules = cfg.denyRules || []
-  cfg.hardCategories = cfg.hardCategories || DEFAULT_HARD_CATEGORIES
-  cfg.judgeTimeoutMs = cfg.judgeTimeoutMs || 20000
-  cfg.trustRoots = Array.isArray(cfg.trustRoots) ? cfg.trustRoots : []
+  for (const field of ARRAY_CONFIG_FIELDS) {
+    if (cfg[field] !== undefined && !Array.isArray(cfg[field])) {
+      console.warn(`[${NAME}] 配置字段 ${field} 不是数组，回退默认值`)
+      delete cfg[field]
+    }
+  }
+  if (Array.isArray(cfg.denyKeywords) && cfg.denyKeywords.length === 0) {
+    console.warn(`[${NAME}] denyKeywords 为空，回退默认危险词（如需清空请逐条删除而非清空数组）`)
+    cfg.denyKeywords = DEFAULT_DENY_KEYWORDS.slice()
+  }
+  cfg.denyKeywords = (cfg.denyKeywords || DEFAULT_DENY_KEYWORDS).filter((k) => typeof k === 'string' && k.trim())
+  if (cfg.denyKeywords.length === 0) cfg.denyKeywords = DEFAULT_DENY_KEYWORDS.slice()
+  cfg.allowRules = (cfg.allowRules || DEFAULT_ALLOW_RULES).filter((rule) => rule && typeof rule === 'object').map((rule) => decorateRule(rule, 'allowRules'))
+  cfg.denyRules = (cfg.denyRules || []).filter((rule) => rule && typeof rule === 'object')
+  cfg.hardCategories = (cfg.hardCategories || DEFAULT_HARD_CATEGORIES).filter((c) => typeof c === 'string' && c)
+  if (cfg.hardCategories.length === 0) cfg.hardCategories = DEFAULT_HARD_CATEGORIES.slice()
+  cfg.judgeTimeoutMs = Number.isFinite(cfg.judgeTimeoutMs) && cfg.judgeTimeoutMs > 0 ? cfg.judgeTimeoutMs : 20000
+  cfg.trustRoots = (Array.isArray(cfg.trustRoots) ? cfg.trustRoots : []).filter((r) => typeof r === 'string' && r.trim())
   cfg.projectTrust = Array.from(new Set((Array.isArray(cfg.projectTrust) ? cfg.projectTrust : []).map(normalizeProjectRootPath).filter(Boolean))).slice(0, 20)
   cfg.shadow = cfg.shadow === true
   cfg.denyEscalateConsecutive = Number.isFinite(cfg.denyEscalateConsecutive) && cfg.denyEscalateConsecutive > 0 ? cfg.denyEscalateConsecutive : 3
   cfg.denyEscalateTotal = Number.isFinite(cfg.denyEscalateTotal) && cfg.denyEscalateTotal > 0 ? cfg.denyEscalateTotal : 20
   cfg.onboarded = cfg.onboarded === true
+  // 可选：给 Flash 判定单独指定模型（默认跟随会话默认模型）
+  const jm = cfg.judgeModel
+  if (jm && typeof jm === 'object' && typeof jm.provider === 'string' && typeof jm.model === 'string' && jm.provider.trim() && jm.model.trim()) {
+    cfg.judgeModel = { provider: jm.provider.trim(), model: jm.model.trim() }
+  } else {
+    delete cfg.judgeModel
+  }
   return cfg
 }
 
-let config = loadJson(ALLOWLIST_PATH, null)
-if (!config || typeof config !== 'object') {
-  config = {
+function defaultConfig() {
+  return normalizeConfig({
     version: 3,
     denyKeywords: DEFAULT_DENY_KEYWORDS,
     allowRules: DEFAULT_ALLOW_RULES,
@@ -862,22 +1038,70 @@ if (!config || typeof config !== 'object') {
     shadow: false,
     denyEscalateConsecutive: 3,
     denyEscalateTotal: 20,
-    onboarded: false
+    onboarded: false,
+  })
+}
+
+// 读取配置：区分「文件不存在」与「文件损坏」。损坏时隔离原文件并进入降级模式
+// （自动审批全部转人工），绝不静默用默认配置覆盖，避免 denyRules/trustRoots 被清零。
+function readConfigFromDisk() {
+  if (!existsSync(ALLOWLIST_PATH)) return { config: null, corrupt: false }
+  try {
+    const parsed = JSON.parse(readFileSync(ALLOWLIST_PATH, 'utf8'))
+    return { config: parsed && typeof parsed === 'object' ? parsed : null, corrupt: false }
+  } catch (error) {
+    return { config: null, corrupt: true, error }
   }
-  saveJson(ALLOWLIST_PATH, config)
-} else {
-  config = normalizeConfig(config)
-  if (config.version !== 3) { config.version = 3; saveJson(ALLOWLIST_PATH, config) }
+}
+let configDegraded = false
+let configDegradedReason = ''
+function quarantineCorruptConfig() {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+  const bad = `${ALLOWLIST_PATH}.corrupt-${stamp}`
+  try {
+    renameSync(ALLOWLIST_PATH, bad)
+    console.error(`[${NAME}] allowlist.json 损坏，已隔离到 ${bad}；自动审批降级为全人工`)
+    audit(`CONFIG 损坏，隔离 ${bad}，自动审批降级为人工`)
+  } catch (error) {
+    console.error(`[${NAME}] 隔离损坏配置失败`, error)
+  }
+}
+
+let config
+{
+  const init = readConfigFromDisk()
+  if (init.corrupt) {
+    configDegraded = true
+    configDegradedReason = 'allowlist.json 解析失败（已隔离）'
+    quarantineCorruptConfig()
+    config = defaultConfig()
+  } else if (!init.config) {
+    config = defaultConfig()
+    if (!saveJson(ALLOWLIST_PATH, config)) console.error(`[${NAME}] 初始化配置写入失败，本次运行使用默认配置（不会自动放行）`)
+  } else {
+    config = normalizeConfig(init.config)
+    if (config.version !== 3) { config.version = 3; saveJson(ALLOWLIST_PATH, config) }
+  }
 }
 
 // 热更新：每次审批前重新读盘 allowlist.json（小文件、审批频率低，无性能问题），
-// 使手动修改配置无需重启即可生效
+// 使手动修改配置无需重启即可生效；文件损坏时保持降级状态，不覆盖盘上文件。
 function reloadConfig() {
-  const disk = loadJson(ALLOWLIST_PATH, null)
-  if (disk && typeof disk === 'object') {
-    const prev = config
-    config = normalizeConfig(disk)
-    if (!config.version) config.version = prev.version || 3
+  const disk = readConfigFromDisk()
+  if (disk.corrupt) {
+    if (!configDegraded) {
+      configDegraded = true
+      configDegradedReason = 'allowlist.json 解析失败（已隔离）'
+      quarantineCorruptConfig()
+    }
+    return
+  }
+  if (!disk.config) return
+  config = normalizeConfig(disk.config)
+  if (configDegraded) {
+    configDegraded = false
+    configDegradedReason = ''
+    audit('CONFIG 配置恢复正常，自动审批解除降级')
   }
 }
 
@@ -932,6 +1156,21 @@ function buildRule(tool, mode, category, fp, cmd, description, source) {
   rule.hitCount = 0
   return rule
 }
+// /revert 的「撤销即降级为永久人工」规则：只生成能稳定命中的确定性规则；
+// 拿不到命令意图/结构化路径时返回 null（旧实现会退化成 tool+mode 裸规则，等于整类工具永久人工）。
+function buildRevertRule(event) {
+  const rule = { tool: String(event.tool || '') }
+  if (!rule.tool) return null
+  if (event.mode) rule.mode = String(event.mode)
+  const cmd = String(event.commandPattern || '')
+  const cwd = String(event.cwd || '')
+  if (cmd && cwd) { rule.commandPattern = cmd; rule.cwdPrefix = cwd; return rule }
+  const target = String(event.targetPath || '')
+  if (target.startsWith('/')) { rule.contains = target; rule.argsContains = true; return rule }
+  const fp = extractOperationFingerprint(event.justification || event.reason || '')
+  if (fp) { rule.contains = fp; return rule }
+  return null
+}
 function sameRule(a, b) {
   if (!a || !b) return false
   return String(a.tool || '') === String(b.tool || '') &&
@@ -946,21 +1185,39 @@ function hasRule(list, rule) {
   return (list || []).some((r) => sameRule(r, rule))
 }
 
-function trustHit(justification) {
-  const roots = Array.isArray(config.trustRoots) ? config.trustRoots : []
+// 信任目录：必须能从「真实工具入参」确认目标落在信任目录内才放行。
+// justification 是模型自述、可被任意构造，绝不能单独作为信任放行的依据（0.9.2 之前只看它）。
+//   edit/write → 入参里的结构化目标路径（realpath 归一）必须全部落在同一 root 内；
+//   bash       → 必须是已识别的安全命令意图，且生效 cwd 落在 root 内、不能借 cd 跳出会话工作区。
+function trustHit(toolName, justification, argsText, commandCtx, sessionCwd) {
+  const roots = (Array.isArray(config.trustRoots) ? config.trustRoots : [])
+    .map((r) => String(r || '').trim()).filter(Boolean)
   if (roots.length === 0) return null
-  const text = String(justification || '')
-  const paths = []
-  for (const m of text.matchAll(/(?:~\/|\/)[\w@.\/-]+/g)) paths.push(m[0])
-  if (paths.length === 0) return null
-  for (const raw of paths) {
-    const abs = resolveAbsPath(raw, '')
-    for (const root of roots) {
-      const r = String(root || '').trim()
-      if (!r) continue
-      const rabs = resolveAbsPath(r, '')
-      if (abs === rabs || abs.startsWith(rabs.endsWith('/') ? rabs : rabs + '/')) return r
+  const home = homedir()
+  const usable = roots.filter((r) => {
+    const abs = realPathForCheck(resolveAbsPath(r, ''))
+    return abs && abs !== '/' && abs !== home && abs !== '/Users' && abs !== '/tmp'
+  })
+  if (usable.length === 0) return null
+
+  if (toolName === 'bash') {
+    if (!commandCtx || !commandCtx.cwd) return null
+    const realCwd = realPathForCheck(commandCtx.cwd)
+    // cd 跳出会话工作区的命令不在信任范围内
+    if (sessionCwd && !isPathWithin(realCwd, realPathForCheck(sessionCwd))) return null
+    for (const root of usable) {
+      if (isPathWithin(realCwd, realPathForCheck(resolveAbsPath(root, '')))) return root
     }
+    return null
+  }
+
+  const paths = structuredTargetPaths(argsText)
+  if (paths.length === 0) return null
+  const realTargets = targetPathsForMatch(argsText, sessionCwd || '')
+  if (realTargets.length === 0) return null
+  for (const root of usable) {
+    const realRoot = realPathForCheck(resolveAbsPath(root, ''))
+    if (realTargets.every((p) => isPathWithin(p, realRoot))) return root
   }
   return null
 }
@@ -1441,9 +1698,14 @@ function validateRuleEdit(rule, kind, previous) {
 }
 function touchRuleHit(rule) {
   try {
-    rule.hitCount = (rule.hitCount || 0) + 1
-    rule.lastHit = Date.now()
-    saveJson(ALLOWLIST_PATH, config)
+    // 先重读磁盘，再用稳定 id 找回同一条规则：避免命中计数把别人（设置页/手改）
+    // 刚写入的修改用旧内存整体覆盖（lost update）。
+    reloadConfig()
+    const id = ruleStableId(rule, 'allowRules')
+    const fresh = (config.allowRules || []).find((r) => ruleStableId(r, 'allowRules') === id) || rule
+    fresh.hitCount = (fresh.hitCount || 0) + 1
+    fresh.lastHit = Date.now()
+    if (!saveConfig()) console.error(`[${NAME}] 命中计数写入失败（不影响本次放行）`)
   } catch { /* 统计失败不影响放行 */ }
 }
 // 从 justification 提取「操作指纹」：路径 / 文件名 / 项目名等有区分度的片段。
@@ -1716,7 +1978,10 @@ export default {
               if (!exists) {
                 config.allowRules = config.allowRules || []
                 config.allowRules.push(rule)
-                saveJson(ALLOWLIST_PATH, config)
+                if (!saveConfig()) {
+                  config.allowRules.pop()
+                  return send(500, { ok: false, error: '配置写入失败（磁盘或权限），规则未保存' })
+                }
                 audit(`REMEMBER event=${eventId} tool=${tool} mode=${mode} ${rule.commandPattern ? 'cmd=' + rule.commandPattern + ' cwd=' + rule.cwdPrefix : 'path=' + rule.contains}`)
               }
               return send(200, { ok: true, rule, already: exists })
@@ -1741,14 +2006,28 @@ export default {
               reloadConfig()
               const event = findApprovalEvent(eventId, body)
               if (!event) return send(404, { ok: false, error: '未找到该审批事件' })
+              // 按「记住」时实际生成的规则口径反查：命令意图+cwd / 结构化目标路径 / 旧文本指纹，
+              // 只删真正由该事件记住的规则，不用单一指纹去猜（否则会漏删或误删）。
+              const target = String(event.targetPath || '')
+              const cmd = String(event.commandPattern || '')
+              const evCwd = String(event.cwd || '')
               const fp = rememberFingerprint(event.justification || event.reason || '')
-              if (!fp) return send(400, { ok: false, error: '该操作没有可提取的指纹' })
+              if (!target && !(cmd && evCwd) && !fp) return send(400, { ok: false, error: '该操作没有可定位的规则指纹' })
+              const matchesEvent = (r) => {
+                if (!r || r.category) return false
+                if (String(r.tool || '') !== String(event.tool || '')) return false
+                if (String(r.mode || '') !== String(event.mode || '')) return false
+                if (cmd && evCwd && String(r.commandPattern || '') === cmd && String(r.cwdPrefix || '') === evCwd) return true
+                if (target && r.argsContains === true && String(r.contains || '') === target) return true
+                if (fp && !r.commandPattern && !r.argsContains && String(r.contains || '') === fp) return true
+                return false
+              }
               const before = (config.allowRules || []).length
-              config.allowRules = (config.allowRules || []).filter((r) => !(r && !r.category && r.tool === event.tool && (r.mode || '') === (event.mode || '') && String(r.contains || '') === fp))
+              config.allowRules = (config.allowRules || []).filter((r) => !matchesEvent(r))
               const removed = before - config.allowRules.length
               if (removed > 0) {
-                saveJson(ALLOWLIST_PATH, config)
-                audit(`FORGET  event=${eventId} tool=${event.tool} mode=${event.mode || 'none'} contains=${fp}`)
+                if (!saveConfig()) return send(500, { ok: false, error: '配置写入失败（磁盘或权限），规则未删除' })
+                audit(`FORGET  event=${eventId} tool=${event.tool} mode=${event.mode || 'none'} removed=${removed}`)
               }
               return send(200, { ok: true, removed, already: removed === 0 })
             } catch (e) {
@@ -1847,8 +2126,11 @@ export default {
               const path = url.searchParams.get('path') || ''
               if (!Number.isInteger(eventId) || !path) return send(res, 400, { ok: false, error: 'eventId/path 必填' })
               const snaps = loadEventSnapshots(eventId)
+              // 相对路径按「事件发生时的 cwd」解析（而不是插件进程 cwd），否则 diff 会 404
+              const diffEvent = findApprovalEvent(eventId)
+              const evCwd = diffEvent && diffEvent.cwd ? String(diffEvent.cwd) : ''
               // client 传的是 justification 中的原始路径（可能绝对/相对/裸文件名），多基准对齐快照的绝对路径
-              const base = resolveAbsPath(path)
+              const base = resolveAbsPath(path, evCwd)
               const baseName = String(path).split('/').pop()
               const snap = snaps.find((s) => s.path === base || s.path === path)
                 || snaps.find((s) => s.path.endsWith('/' + path) || (baseName && s.path.endsWith('/' + baseName)))
@@ -1883,19 +2165,8 @@ export default {
               const eventId = Number.parseInt(String(body.eventId || ''), 10)
               if (!sessionId || !Number.isInteger(eventId)) return send(res, 400, { ok: false, error: 'sessionId/eventId 必填' })
               // 读取事件信息组装撤销指令
-              const event = (() => {
-                try {
-                  const text = readFileSync(EVENTS_PATH, 'utf8')
-                  for (const line of text.split('\n')) {
-                    if (!line.trim()) continue
-                    try {
-                      const ev = JSON.parse(line)
-                      if (ev.id === eventId) return ev
-                    } catch { /* 跳过 */ }
-                  }
-                } catch { /* 无 */ }
-                return null
-              })()
+              // 复用增量缓存（readAllEvents）按 id 反查：不再每次全量 readFileSync
+              const event = findApprovalEvent(eventId)
               if (!event) return send(res, 404, { ok: false, error: '未找到该事件' })
               const files = (event.files || []).map((f) => '`' + f + '`').join('、')
               const snapDir = SNAPSHOTS_DIR
@@ -1913,13 +2184,18 @@ export default {
               const result = await sendToSession(sessionId, content)
               audit(`REVERT  event=${eventId} session=${sessionId} via=${result.via || 'none'} | ${event.justification ? event.justification.slice(0, 80) : ''}`)
               if (result.ok) {
-                const fp = extractOperationFingerprint(event.justification || event.reason || '')
-                const negRule = { tool: event.tool }
-                if (event.mode) negRule.mode = event.mode
-                if (fp) negRule.contains = fp
-                const dup = (config.denyRules || []).some((r) => r.tool === negRule.tool && r.mode === negRule.mode && r.contains === negRule.contains)
-                if (!dup) { config.denyRules.push(negRule); saveJson(ALLOWLIST_PATH, config) }
-                audit(`NEGATIVE revert event=${eventId} → 撤销操作已降级为永久人工`)
+                const negRule = buildRevertRule(event)
+                if (negRule) {
+                  const dup = (config.denyRules || []).some((r) => sameRule(r, negRule))
+                  if (!dup) {
+                    reloadConfig()
+                    config.denyRules.push(negRule)
+                    if (saveConfig()) audit(`NEGATIVE revert event=${eventId} rule=${JSON.stringify(negRule)} → 撤销操作已降级为永久人工`)
+                    else console.error(`[${NAME}] 撤销降级规则写入失败，本次仅内存生效`)
+                  }
+                } else {
+                  audit(`NEGATIVE skip event=${eventId}（无确定性约束，不生成退化规则）`)
+                }
               }
               send(res, result.ok ? 200 : 500, result)
             } catch (e) {
@@ -2004,6 +2280,9 @@ export default {
     })
 
     const resolveModel = () => {
+      // allowlist.json 中显式配置的判定模型优先（用于便宜小模型；默认跟随会话默认模型）
+      const override = judgeModelConfig()
+      if (override) return override
       try {
         const sel = agentDefaultModel && typeof agentDefaultModel.currentSelection === 'function'
           ? agentDefaultModel.currentSelection()
@@ -2157,6 +2436,9 @@ export default {
     }
 
     ctx.on('approval/request', async (req, next) => {
+      // 一旦 await next() 返回，本处理器就“已答复”；此后任何异常都不能再调用一次 next()，
+      // 否则同一审批会被下游答复两次（0.9.2 的重复答复隐患）。
+      let settledOutcome
       try {
         reloadConfig()
         const session = req.agent && req.agent.session
@@ -2192,13 +2474,24 @@ export default {
         // 转人工统一处理：记录 pending → 交下游（web answerer）→ 记录终态事件（关闭提示条）
         const forwardToHuman = async (sid, tName, tMode, rsn, jst, cat, why) => {
           recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-pending', { kind: 'manual-pending', category: cat || '', path: why, args: judgeArgs, cwd: effectiveCwd, commandPattern })
-          const out = await next()
-          recordOutcome(sid, tName, tMode, rsn, jst, cat, out, sessionCwd)
-          if (out === 'allowed-once') {
-            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-approved', { kind: 'manual-approved', category: cat || '', path: why, args: judgeArgs, cwd: effectiveCwd, commandPattern })
-          } else if (out === 'rejected') {
-            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-rejected', { kind: 'manual-rejected', category: cat || '', path: why, args: judgeArgs, cwd: effectiveCwd, commandPattern })
+          let out
+          try {
+            out = await next()
+            settledOutcome = out
+          } catch (error) {
+            // 下游答复通道本身失败：按拒绝处理（fail-closed），且不再二次 next()
+            console.error(`[${NAME}] 人工审批通道失败，按拒绝处理`, error)
+            audit(`FORWARD-FAIL ${tName} mode=${tMode || 'none'} path=${why || ''} → 拒绝（下游异常）`)
+            return 'rejected'
           }
+          try {
+            recordOutcome(sid, tName, tMode, rsn, jst, cat, out, sessionCwd)
+            if (out === 'allowed-once') {
+              recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-approved', { kind: 'manual-approved', category: cat || '', path: why, args: judgeArgs, cwd: effectiveCwd, commandPattern })
+            } else if (out === 'rejected') {
+              recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-rejected', { kind: 'manual-rejected', category: cat || '', path: why, args: judgeArgs, cwd: effectiveCwd, commandPattern })
+            }
+          } catch (error) { console.error(`[${NAME}] 记录人工裁决结果失败`, error) }
           return out
         }
 
@@ -2213,9 +2506,17 @@ export default {
           return forwardToHuman(sid, tName, tMode, rsn, jst, cat, 'shadow-mode')
         }
 
+        // 0. 配置降级（allowlist.json 损坏被隔离）：规则不可信 → 自动审批全部转人工
+        if (configDegraded) {
+          audit(`DEGRADED ${toolName} mode=${mode || 'none'} ${configDegradedReason} → 人工`)
+          return forwardToHuman(sessionId, toolName, mode, reason, justification, '', 'config-degraded')
+        }
+
         // 1. DENY 层：不可逆危险词 → 转人工（fail-safe，最高优先）
-        if (looksDeny(toolName + ' ' + reason)) {
-          audit(`DENY    ${toolName} mode=${mode || 'none'} | ${reason.slice(0, 160)}`)
+        // 判定文本必须包含真实工具入参与命令意图：只凭 reason（模型自述）会漏掉
+        // “理由写得很温和、真实命令是 rm -rf”的情况。
+        if (looksDeny(toolName + ' ' + reason + ' ' + judgeArgs + ' ' + commandPattern)) {
+          audit(`DENY    ${toolName} mode=${mode || 'none'} args=${judgeArgs.length}B | ${reason.slice(0, 160)}`)
           return forwardToHuman(sessionId, toolName, mode, reason, justification, '', 'deny')
         }
 
@@ -2256,7 +2557,7 @@ export default {
         }
 
         // 2b. 可写根目录信任：一次性配置，范围内的操作直接放行（零点击）
-        const trustedRoot = trustHit(justification)
+        const trustedRoot = trustHit(toolName, justification, callInfo && callInfo.arguments ? callInfo.arguments : '', commandCtx, sessionCwd)
         if (trustedRoot) {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'trust')
           audit(`TRUST   ${toolName} mode=${mode || 'none'} root=${trustedRoot}`)
@@ -2337,14 +2638,16 @@ export default {
           const rule = buildRule(toolName, mode, cat, fingerprint, commandCtx, '', 'user')
           if (!hasRule(config.denyRules, rule)) {
             config.denyRules.push(rule)
-            saveJson(ALLOWLIST_PATH, config)
-            audit(`DENYRULE ${toolName} mode=${mode || 'none'} 被人工拒绝，已升级永久人工 ${JSON.stringify(rule)}`)
+            if (saveConfig()) audit(`DENYRULE ${toolName} mode=${mode || 'none'} 被人工拒绝，已升级永久人工 ${JSON.stringify(rule)}`)
+            else console.error(`[${NAME}] 拒绝规则写入失败，本次仅内存生效`)
           }
         }
         return outcome
 
       } catch (error) {
         console.error(`[${NAME}] 判断过程出错，回退人工`, error)
+        // 已把结果答复给宿主（await next() 已返回）时绝不能再调用一次 next()
+        if (settledOutcome !== undefined) return settledOutcome
         return next()
       }
     }, { prepend: true })

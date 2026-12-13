@@ -7,6 +7,8 @@
 `dsh-moongate` is a fork of [`dsh-approval-gate@0.5.0`](https://github.com/suiyideali/dsh-moongate). The data directory and permission preset stay the same.
 
 > Since 0.9.0 the confirmation-learning stack has been removed (session memory, cross-session promotion, graduation, self-learning, semantic reuse, two-stage judging) together with the stop-loss observation log. Everything that remains has deterministic semantics. See [v0.9.0 release notes](docs/releases/v0.9.0.md).
+>
+> 0.9.3 fixes the DSH 0.3 panel outage (all panel APIs returned 503), silent config resets after a corrupt write, snapshots copying files outside the session, and more; see [v0.9.3 release notes](docs/releases/v0.9.3.md).
 
 ## What it does
 
@@ -19,7 +21,7 @@ DSH asks you to confirm every out-of-sandbox operation by default. `dsh-moongate
 | **Read-only fast path** | Strictly read-only `git status` / `gh pr view` / `ls` / `cat` / `grep` / `sed -n` pass immediately after install; whitelisted programs only, no pipes/redirection/command substitution, paths inside the session cwd, no rules or snapshots written |
 | **Allow rules** | Match by tool / mode / description substring / operation signature; "Remember this operation" on any approval row writes one immediately |
 | **Project trust** | Inside a trusted project root, `edit`/`write` and recognised test/build commands pass; `push` and out-of-root paths still ask |
-| **Trusted roots** | Any path under a configured writable root that appears in the reason passes without asking |
+| **Trusted roots** | Structured target paths (`edit`/`write` arguments, realpath-normalised) must all sit inside one configured root; `bash` requires its command directory to be inside the root and the session cwd. Paths merely mentioned in the reason no longer count |
 | **Permanent manual** | `denyRules` matches go straight to the human; rejecting an operation adds a rule automatically so the same operation never asks twice |
 | **DENY keywords** | 29 high-risk words by default (`rm -rf`, `force push`, `DROP TABLE`, `credential`, …), editable |
 | **Shadow** | Records "would have been auto-approved" candidates but still asks; no rules, no snapshots |
@@ -128,7 +130,7 @@ flowchart TD
 - **Permanent manual**: `denyRules` match tool / mode / category / substring / signature; never reaches Flash.
 - **Read-only fast path**: strict read-only commands whose paths stay inside the session cwd; `cd` outside records `READONLY-OUTSIDE` and asks.
 - **Project trust**: `edit`/`write` inside a trusted root, recognised test/build commands; bash must have a recognised intent and must not push or hit the network.
-- **Trusted roots**: a path under a trusted root appearing in the reason passes.
+- **Trusted roots**: structured targets only (`edit`/`write` argument paths after realpath); `bash` uses the resolved command directory, and merely naming a root in the reason does not pass.
 - **Allow rules**: `tool`, `mode`, `contains`, plus legacy `category` / `signature` matching.
 - **Flash**: returns `SAFE` or `RISKY:<category>`; only SAFE auto-approves.
 - **Rejection**: builds a `denyRules` entry from the operation fingerprint (tool + mode + category + fingerprint); the same operation goes straight to the human next time.
@@ -144,9 +146,9 @@ All under `~/.dsh/auto-approve/`:
 | File | Content |
 | --- | --- |
 | `allowlist.json` | Config plus `allowRules`, `denyRules`, `denyKeywords`, `hardCategories`, `trustRoots`, `projectTrust`, `shadow`, `denyEscalate*` |
-| `events.jsonl` | Approval events (auto / manual-pending / manual-approved / manual-rejected / escalate / shadow-candidate / outcome) |
+| `events.jsonl` | Approval events (auto / manual-pending / manual-approved / manual-rejected / escalate / shadow-candidate / outcome); rotated to `events.jsonl.<timestamp>` past 20 MB, keeping 3 files |
 | `audit.log` | Per-decision audit (`DENY`, `ALLOW`, `PROJECT`, `TRUST`, `READONLY`, `RISKY`, `MANUAL`, `OUTCOME`, `DENYRULE`, `CONFIG`, …) |
-| `snapshots/` | Content snapshots for out-of-sandbox writes |
+| `snapshots/` | Content snapshots for auto-approved writes: session-cwd files only, sensitive names (`.env`, `id_rsa`, `.ssh`, …) skipped, dir 0700 / files 0600, auto-cleaned after 14 days |
 
 0.9.0 no longer reads or writes `learning.json` / `memory.json`; old files are ignored and can be deleted.
 
@@ -154,8 +156,8 @@ All under `~/.dsh/auto-approve/`:
 
 | Method | Path | Description |
 | --- | --- | --- |
-| GET | `/api/auto-approve/rules` | `{ warnings, config, predefined, setup }` |
-| POST | `/api/auto-approve/rules` | `{ op, kind, value }` — set / add / remove / revert; numeric: `judgeTimeoutMs`, `denyEscalateConsecutive`, `denyEscalateTotal` |
+| GET | `/api/auto-approve/rules` | `{ warnings, degraded, degradedReason, config, predefined, setup }`; `degraded:true` after a corrupt config was quarantined |
+| POST | `/api/auto-approve/rules` | `{ op, kind, value }` — set / add / remove / revert; numeric: `judgeTimeoutMs`, `denyEscalateConsecutive`, `denyEscalateTotal`; `kind:'judgeModel'` pins the judge model (`{provider,model}`, `remove` restores the default) |
 | GET | `/api/auto-approve/events?session=…` | Session approval events |
 | GET | `/api/auto-approve/project-stats` | Approvals aggregated by cwd |
 | GET/POST | `/api/auto-approve/setup` | Detect / write the permission preset |
@@ -166,7 +168,9 @@ All under `~/.dsh/auto-approve/`:
 - **Rejection is strict**: when no fingerprint can be extracted, the whole category is blocked.
 - **Fail safe**: Flash timeouts, errors and unparsable output all go to the human.
 - **Shadow is side-effect free**: no rules, no counters, no snapshots.
-- **Snapshots are append-only** and never auto-cleaned.
+- **Snapshots are minimal**: session-cwd files only, sensitive paths skipped, 0600 files / 0700 dir, auto-cleaned after 14 days.
+- **A corrupt config never resets silently**: `allowlist.json` is quarantined as `allowlist.json.corrupt-<timestamp>` and auto-approval drops to human-only until a valid config is restored; writes are atomic (temp file + rename).
+- **Panel APIs require host admission**: DSH 0.3+ uses `connection.admit()`, DSH 0.2 uses `connection.requestRejection()`; with neither, a local loopback fence still rejects cross-site requests. Unauthenticated `curl` gets 401/403 and admission errors get 500.
 
 ## Upgrading from 0.8
 
