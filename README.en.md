@@ -146,8 +146,8 @@ All under `~/.dsh/auto-approve/`:
 | File | Content |
 | --- | --- |
 | `allowlist.json` | Config plus `allowRules`, `denyRules`, `denyKeywords`, `hardCategories`, `trustRoots`, `projectTrust`, `shadow`, `denyEscalate*` |
-| `events.jsonl` | Approval events (auto / manual-pending / manual-approved / manual-rejected / escalate / shadow-candidate / outcome); rotated to `events.jsonl.<timestamp>` past 20 MB, keeping 3 files |
-| `audit.log` | Per-decision audit (`DENY`, `ALLOW`, `PROJECT`, `TRUST`, `READONLY`, `RISKY`, `MANUAL`, `OUTCOME`, `DENYRULE`, `CONFIG`, …) |
+| `events.jsonl` | Approval events (auto / escalate / manual-pending / manual-approved / manual-rejected / shadow-candidate); rotated to `events.jsonl.<timestamp>` past 20 MB, keeping 3 files; read lazily and incrementally, caching up to 20000 events in memory, with `/api/auto-approve/events` reporting `truncated:true` beyond that |
+| `audit.log` | Per-decision audit (`DENY`, `ALLOW`, `PROJECT`, `TRUST`, `READONLY`, `RISKY`, `MANUAL`, `OUTCOME`, `DENYRULE`, `CONFIG`, `FAILED`, `DEGRADED`, …); rotated to `audit.log.<timestamp>` past 10 MB, keeping 3 files; judge failures record `attempts=` / `kind=` / `took=` |
 | `snapshots/` | Content snapshots for auto-approved writes: session-cwd files only, sensitive names (`.env`, `id_rsa`, `.ssh`, …) skipped, dir 0700 / files 0600, auto-cleaned after 14 days |
 
 0.9.0 no longer reads or writes `learning.json` / `memory.json`; old files are ignored and can be deleted.
