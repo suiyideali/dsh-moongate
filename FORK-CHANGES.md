@@ -104,10 +104,51 @@
 
 | 改动 | 位置 | 说明 |
 | --- | --- | --- |
-| 接口准入 | `src/index.mjs` `requestAdmission` / `guardRoute` | 12 个 `/api/auto-approve/*` 路由统一过同源准入：优先复用宿主 `connection.requestRejection`（Host/Origin 围栏 + 浏览器签名 cookie），服务缺失时回落 loopback 围栏。此前 `curl POST /rules` 可无鉴权写入 `danger-full-access` 规则并整类放行；现在无凭据请求 401 |
+| 接口准入 | `src/index.mjs` `requestAdmission` / `guardRoute` | 12 个 `/api/auto-approve/*` 路由统一过同源准入：优先复用宿主 `connection.requestRejection`（Host/Origin 围栏 + 浏览器签名 cookie），服务缺失或判定抛错时 fail-closed（503/500），不再回落手写围栏。此前 `curl POST /rules` 可无鉴权写入 `danger-full-access` 规则并整类放行；现在无凭据请求 401 |
 | 规则写入收紧 | `validateRuleEdit` | `danger-full-access` 只接受确定性约束：`commandPattern`+`cwdPrefix`、入参绝对路径 + `argsContains:true`、或 `signature`；自由文本 `contains` 一律拒绝（错误提示指向按钮） |
 | 失败可诊断 | `withRetry` / `judgeWithFlash` / `FAILED` 审计 | 记录 `failKind`（timeout/exception）、重试次数与耗时；审计行追加 `attempts/kind/took ms/args 长度`，用于判断 Flash 超时率 |
-| 记住写入确定性规则 | `/remember`、`matchRule` | `bash` 用命令+工作目录生成 `commandPattern`/`cwdPrefix`；`edit`/`write` 用入参绝对路径生成 `contains`+`argsContains`；都拿不到时报错，不再写 0 命中规则。`matchRule` 对 `argsContains` 规则要求工具匹配 + 入参含该路径 |
+| 记住写入确定性规则 | `/remember`、`matchRule` | `bash` 用命令+工作目录生成 `commandPattern`/`cwdPrefix`；`edit`/`write` 用入参绝对路径生成 `contains`+`argsContains`；都拿不到时报错，不再写 0 命中规则。`matchRule` 对 `argsContains` 规则要求工具匹配 + 入参**目标路径**等于该路径（不做全文子串匹配） |
 | 读取优化 | `readAllEvents`、`audit`、`client.js` | `events.jsonl` 由全量重读改为按 inode+size 增量尾部读（含半行 carry）；`audit.log` 超 10MB 轮转保留 3 份；客户端事件轮询合并并发请求，提示条降到 3s 且隐藏页暂停 |
 
 smoke 新增：无 Host / 非 loopback Host / 跨站 / 外域 Origin 四类拒绝断言；`danger-full-access` 规则缺 tool、自由文本、非布尔 `argsContains` 被拒，命令+目录与绝对路径被接受。
+
+## 4. v0.9.2：堵住内容触发路径与并发污染（2026-12-13）
+
+复核 v0.9.1 后发现 `argsContains` 仍用「整个工具入参串 `includes`」匹配：文件正文/old_string 里出现被记住的路径即可命中，模型可借可控内容让 `danger-full-access` 写操作走规则放行。v0.9.2 修正如下：
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| 目标路径精确匹配 | `structuredTargetPaths` / `targetPathsForMatch` / `matchRule` | 只从入参结构化路径字段（`path`/`file_path`/`files[]` 等）取目标并 realpath 归一；`argsContains` 规则改为「目标路径 === 规则路径」，正文提到路径不再命中 |
+| 记住不再猜路径 | `/remember`、事件记录 | 事件记录 `targetPath`（从结构化入参解析，单目标时），`/remember` 直接使用并经 `validateRuleEdit` 校验；不再从截断 600B 的 args 正则猜最长的类路径字符串 |
+| 准入 fail-closed | `connectionAdmission` | 宿主 `connection.requestRejection` 缺失返回 503、抛错返回 500，删除 loopback 回落；与宿主可信 host/绑定地址判定完全一致 |
+| 有效工作目录 | approval handler | 规则匹配与事件记录使用 `cd` 后的有效 cwd（`commandCtx.cwd`），不再一律用会话 cwd |
+| 事件缓存截断可见 | `readAllEvents` / `/events` / `/project-stats` | 超过 20000 条截断时返回 `truncated`/`eventsTruncated`，不静默 |
+| 客户端并发 | `client.js` | `fetchEvents` 返回数组副本（提示条与审查面板互不污染）、全量排序不改原数组、inflight 15s 兜底超时 |
+
+smoke 新增：准入 200/401/403/503（缺服务、取服务抛错）/500（判定抛错）；正文提到记住路径不命中、目标路径命中自动放行；`/remember` 用事件 `targetPath` 生成 `argsContains` 规则。
+
+## 5. v0.9.3：DSH 0.3 准入、配置可靠性与快照收紧（2026-12-13）
+
+v0.9.2 之后复核发现：宿主升级到 DSH 0.3 后 `connection.requestRejection` 被移除，插件 12 个面板接口会全部 503；同时配置落盘、快照与事件文件还有一批可靠性问题。v0.9.3 修正如下：
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| DSH 0.3 准入 | `connectionAdmission` / `requestAdmission` | 优先 `connection.admit()`（0.3 契约：返回 `{peer}` 放行、`{rejection}` 拒绝；两者皆无视为未准入 503），其次兼容 0.2 `requestRejection()`；宿主完全没有准入 API 时回落本地 loopback 围栏（Host 必须本地、拒绝 cross-site/外域 Origin）。读取服务抛错 500，不再全线 503。每请求实时取 `connection` 服务，不再在加载时冻结可用性 |
+| 配置原子写 | `saveJson` / `saveConfig` | 临时文件 + rename 写入、文件 0600；返回布尔值，所有写路径（规则增删改、记住/忘记、命中计数、撤销降级、初始化）写失败时明确报错而不是静默 `{ok:true}` |
+| 配置损坏不静默重置 | `readConfigFromDisk` / `normalizeConfig` / `reloadConfig` | 解析失败时隔离为 `allowlist.json.corrupt-<时间戳>` 并进入降级模式（自动审批全部转人工，`/rules` 返回 `degraded:true` + 原因）；修复配置后自动恢复。字段级校验：数组字段类型错误回退默认、空 `denyKeywords` 回退默认、`judgeTimeoutMs`/`trustRoots`/`judgeModel` 校验，避免坏值把安全策略清零 |
+| 并发写不丢更新 | `reloadConfig` / `touchRuleHit` / `/remember` / `/revert` | 写入前重读磁盘、按稳定 id 定位规则；命中计数不再用旧内存整体覆盖别人刚写入的修改；`/revert` 先重读再追加降级规则 |
+| `/setup` 原子写 | `ensureAutoApprovePreset` / `writeTextAtomic` | 写 profile 的 `cordis.patch.yml` 前先备份、临时文件 + rename、回读校验，失败自动回滚；仅在 `presets:` 块内识别 `auto-approve:`，注释里出现同名字符串不再误判「已配置」 |
+| DENY 看真实入参 | approval handler | DENY 判定文本 = 工具名 + 理由 + 实际工具参数 + 命令意图；理由写得温和、真实命令是 `rm -rf` 时仍会拦下（审计行带参数字节数） |
+| trustRoots 收紧 | `trustHit` | 只认结构化目标路径：`edit`/`write` 的入参目标（realpath）必须全部落在同一信任根内；`bash` 的命令目录必须在根内且在会话 cwd 内；理由文本提到根目录不再放行；拒绝把 `/`、家目录、`/Users`、`/tmp` 当作信任根 |
+| 快照最小化 | `saveEventSnapshots` / `cleanupExpiredSnapshots` | 只抄会话 cwd 内文件，敏感路径（`.env`/`.netrc`/`id_rsa`/`.ssh`/`.aws`/`.pem` 等）跳过；目录 0700、文件 0600；超过 14 天自动清理；快照来源改为结构化目标路径，不再从 justification 正则猜 |
+| 事件文件轮转 | `rotateEventsIfNeeded` / `recordApprovalEvent` | `events.jsonl` 超过 20MB 轮转为 `events.jsonl.<时间戳>`，保留 3 份；事件 id 惰性初始化，不再在加载时全量读盘 |
+| 事件缓存短读 | `readAllEvents` | 只把真正读到的字节记为已消费，并发截断/短读不再静默丢事件；截断标记在重建缓存时重置 |
+| 审批只答复一次 | approval handler | `await next()` 返回后标记已答复，外层异常不再二次调用 `next()`（避免同一审批被答复两次）；人工审批通道异常按拒绝处理 |
+| 被拒规则写入 | 4d 中立类别分支 | 人工拒绝升级 `denyRules` 时检查写入结果，失败不再假成功 |
+| `/diff` 相对路径 | `/api/auto-approve/diff` | 相对路径按「事件发生时的 cwd」解析，不再按插件进程 cwd；事件反查复用增量缓存，不再全量 `readFileSync` |
+| `/revert` 规则 | `buildRevertRule` | 只生成能命中的确定性规则（命令+目录 / 结构化路径 / 旧指纹）；拿不到约束时不再生成 `tool+mode` 裸规则（那等于整类工具永久人工） |
+| `/forget` 精确反查 | `/api/auto-approve/forget` | 按记住时的规则口径（命令+cwd / 结构化路径 / 旧指纹）三路匹配，只删该事件记住的规则 |
+| 判定模型可配 | `judgeModel` / `resolveModel` | `allowlist.json` 或 `/rules` 的 `kind:'judgeModel'` 可指定 Flash 判定模型；默认仍跟随会话默认模型 |
+| 版本与兼容 | `package.json` `engines.dsh` | 声明支持的 DSH 版本范围 |
+
+smoke 新增：0.3 `admit` 放行/401/403/空对象 503、0.2 `requestRejection` 兼容、无准入 API 回落 loopback；配置损坏隔离 + 降级 + 恢复；`/forget` 精确删除；`judgeModel` 设置/移除；DENY 看真实参数；trustRoots 结构化目标；快照敏感跳过 + 0600；`/revert` 不生成裸规则；事件轮转。

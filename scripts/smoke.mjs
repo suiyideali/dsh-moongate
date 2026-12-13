@@ -1,7 +1,7 @@
 // Smoke tests for the dsh-approval-gate fork.
 // Runs without DSH: uses a temporary DSH_HOME so the plugin's top-level
 // config initialization cannot touch the real profile.
-import { mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync, appendFileSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync, appendFileSync, symlinkSync, realpathSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
@@ -63,6 +63,11 @@ let flashQueue = []
 let lastPrompt = ''
 const handlers = new Map()
 const routes = new Map()
+// 准入模拟：0.3 用 connection.admit()，0.2 用 connection.requestRejection()；
+// 两者都没有时插件回落本地 loopback 围栏。测试里切换 connectionMock 覆盖各契约。
+let connectionMock = {
+  admit: () => ({ peer: { kind: 'browser' } }),
+}
 const ctx = {
   llm: {
     stream: async function* (req) {
@@ -73,7 +78,7 @@ const ctx = {
     }
   },
   permissionPresets: { current: () => 'auto-approve' },
-  get: () => null,
+  get: (name) => (name === 'connection' ? connectionMock : null),
   on: (name, fn) => { handlers.set(name, fn); return () => {} },
   effect: (fn) => { const dispose = fn(); return () => { if (typeof dispose === 'function') dispose() } },
   timeout: () => new Promise(() => {}),
@@ -109,23 +114,51 @@ const callApi = async (path, method, body) => {
   return { status, text, json: text ? JSON.parse(text) : null }
 }
 
-// 准入围栏：没有浏览器 Host/Origin 事实的请求必须被拒（DNS rebinding / 本地脚本）
-const probeFence = async (headers) => {
+// 准入：优先宿主准入 API（0.3 admit / 0.2 requestRejection）；无 API 时回落本地 loopback 围栏
+const probeFence = async () => {
   const handler = routes.get('/api/auto-approve/rules')
   const req = new EventEmitter()
   req.method = 'GET'
   req.url = '/api/auto-approve/rules'
-  req.headers = headers
+  req.headers = {}
   process.nextTick(() => req.emit('end'))
   let status = 0
   const res = { writeHead: (code) => { status = code }, end: () => {} }
   await handler(req, res)
   return status
 }
-assert.equal(await probeFence({}), 403, 'no Host header is refused')
-assert.equal(await probeFence({ host: 'evil.example' }), 403, 'non-loopback Host is refused')
-assert.equal(await probeFence({ host: '127.0.0.1:1234', 'sec-fetch-site': 'cross-site' }), 403, 'cross-site request is refused')
-assert.equal(await probeFence({ host: '127.0.0.1:1234', origin: 'http://evil.example' }), 403, 'foreign Origin is refused')
+assert.equal(await probeFence(), 200, 'sanctioned admission allows the panel request')
+// 0.3 契约：admit() → { rejection }
+connectionMock = { admit: () => ({ rejection: 401 }) }
+assert.equal(await probeFence(), 401, 'host rejection status is propagated')
+connectionMock = { admit: () => ({ rejection: 403 }) }
+assert.equal(await probeFence(), 403, 'cross-site rejection status is propagated')
+// 0.3 契约：admit() → { peer } 放行
+connectionMock = { admit: (req) => ({ peer: { kind: 'browser', headers: req.headers } }) }
+assert.equal(await probeFence(), 200, '0.3 peer admission allows the panel request')
+// 0.3 契约：admit() 抛错 fail-closed
+connectionMock = { admit: () => { throw new Error('boom') } }
+assert.equal(await probeFence(), 500, 'admit exception fails closed')
+// 0.3 契约：既无 peer 也无 rejection fail-closed
+connectionMock = { admit: () => ({}) }
+assert.equal(await probeFence(), 503, 'admit without peer/rejection fails closed')
+// 0.2 契约：requestRejection 依旧兼容
+connectionMock = { requestRejection: () => 401 }
+assert.equal(await probeFence(), 401, '0.2 requestRejection still propagates status')
+connectionMock = { requestRejection: () => undefined }
+assert.equal(await probeFence(), 200, '0.2 requestRejection allow path')
+// 无任何准入 API：回落本地 loopback 围栏（空 Host 视为非本地 → 403，既不裸奔也不 503）
+const originalGet = ctx.get
+ctx.get = () => null
+assert.equal(await probeFence(), 403, 'missing connection service uses loopback fence')
+ctx.get = () => { throw new Error('boom') }
+// 服务读取自身失败 = 宿主内部异常 → 500（仍是 fail-closed，不会裸放行）
+assert.equal(await probeFence(), 500, 'connection lookup error fails closed')
+connectionMock = { requestRejection: () => { throw new Error('boom') } }
+ctx.get = () => connectionMock
+assert.equal(await probeFence(), 500, 'requestRejection exception fails closed')
+ctx.get = originalGet
+connectionMock = { admit: () => ({ peer: { kind: 'browser' } }) }
 
 // 一键配置权限预设必须写入当前 profile（desktop），而不是硬编码的 profiles/web。
 const setupBefore = await callApi('/api/auto-approve/setup', 'GET')
@@ -702,5 +735,180 @@ await callApi('/api/auto-approve/counters-reset', 'POST', { sessionId: 'esc-test
 const escReset = await callApi('/api/auto-approve/counters?sessionId=esc-test', 'GET')
 assert.equal(escReset.json.consecutive, 0, 'counters reset clears consecutive')
 assert.equal(escReset.json.total, 0, 'counters reset clears total')
+
+// 路径规则只认结构化目标路径：正文提到该路径不得命中（防模型可控内容触发规则）
+const safeTarget = join(cwd, 'remembered-target.txt')
+writeFileSync(safeTarget, 'x', 'utf8')
+const realSafeTarget = realpathSync(safeTarget)
+writeFileSync(allowlistPath, JSON.stringify({
+  version: 3,
+  allowRules: [{ tool: 'write', mode: 'workspace-write', contains: realSafeTarget, argsContains: true, description: 'path rule' }]
+}), 'utf8')
+flashReply = 'RISKY:neutral'
+const pathSid = 'path-rule-test'
+feedToolCallTool(pathSid, 'call-mention', 'write', { file_path: join(cwd, 'other.txt'), content: 'mentions ' + realSafeTarget })
+nextCalls = 0
+const mentionOut = await approval({
+  agent: { session: { id: pathSid, cwd } },
+  toolName: 'write',
+  callId: 'call-mention',
+  reason: 'escalate sandbox to workspace-write: write ' + join(cwd, 'other.txt'),
+}, nextAllowed)
+assert.equal(mentionOut, 'allowed-once')
+assert.equal(nextCalls, 1, 'content mentioning a remembered path does not auto-allow')
+feedToolCallTool(pathSid, 'call-target', 'write', { file_path: safeTarget, content: 'x' })
+nextCalls = 0
+const targetOut = await approval({
+  agent: { session: { id: pathSid, cwd } },
+  toolName: 'write',
+  callId: 'call-target',
+  reason: 'escalate sandbox to workspace-write: write ' + safeTarget,
+}, nextAllowed)
+assert.equal(targetOut, 'allowed-once')
+assert.equal(nextCalls, 0, 'matching structured target path auto-allows via rule')
+
+// 记住：从事件的结构化目标路径生成规则，并过 /rules 同一套校验
+const pendingPathEvent = readEvents().filter((ev) => ev.sessionId === pathSid && ev.kind === 'manual-pending').pop()
+assert.ok(pendingPathEvent && String(pendingPathEvent.targetPath || '').startsWith('/'), 'event records structural target path')
+const rememberedPath = await callApi('/api/auto-approve/remember', 'POST', { eventId: pendingPathEvent.id })
+assert.equal(rememberedPath.status, 200, 'remember builds a rule from structural target path')
+assert.equal(rememberedPath.json.rule.argsContains, true, 'remembered rule uses path fingerprint')
+assert.ok(rememberedPath.json.rule.contains.startsWith('/'), 'remembered rule stores an absolute path')
+
+// ============================ v0.9.3 回归 ============================
+
+// A. /forget 按「记住时的规则口径」精确反查：只删该事件记住的那一条
+// 记住的规则绑定的是该事件的结构化目标路径（此处是正文提及测试用的 other.txt）
+const rememberedContains = rememberedPath.json.rule.contains
+const countTargetRules = (rules) => rules.filter((r) => r.contains === rememberedContains).length
+const rulesBeforeForget = (await callApi('/api/auto-approve/rules', 'GET')).json
+const targetRulesBefore = countTargetRules(rulesBeforeForget.config.allowRules)
+assert.equal(targetRulesBefore, 1, 'fixture: exactly the remembered path rule present')
+const forgotten = await callApi('/api/auto-approve/forget', 'POST', { eventId: pendingPathEvent.id })
+assert.equal(forgotten.status, 200, 'forget endpoint works')
+assert.equal(forgotten.json.removed, 1, 'forget removes exactly the remembered rule')
+const rulesAfterForget = (await callApi('/api/auto-approve/rules', 'GET')).json
+assert.equal(countTargetRules(rulesAfterForget.config.allowRules), 0, 'forget removed only the remembered rule')
+const forgottenAgain = await callApi('/api/auto-approve/forget', 'POST', { eventId: pendingPathEvent.id })
+assert.equal(forgottenAgain.json.removed, 0, 'forget is idempotent (no matching rule left)')
+
+// B. judgeModel 可显式配置（默认跟随会话默认模型）
+const jmSet = await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'judgeModel', value: { provider: 'deepseek-official', model: 'deepseek-v4-flash' } })
+assert.equal(jmSet.status, 200, 'judgeModel set accepted')
+assert.deepEqual((await callApi('/api/auto-approve/rules', 'GET')).json.config.judgeModel, { provider: 'deepseek-official', model: 'deepseek-v4-flash' }, 'judgeModel persisted')
+assert.equal((await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'judgeModel', value: { provider: 'x' } })).status, 400, 'judgeModel requires provider and model')
+assert.equal((await callApi('/api/auto-approve/rules', 'POST', { op: 'remove', kind: 'judgeModel' })).status, 200, 'judgeModel remove accepted')
+assert.equal((await callApi('/api/auto-approve/rules', 'GET')).json.config.judgeModel, null, 'judgeModel falls back to session default')
+
+// C. DENY 判定必须看真实工具入参：理由写得温和、命令是 rm -rf 时仍然拦下
+writeFileSync(allowlistPath, JSON.stringify({ version: 3, shadow: false, allowRules: [{ mode: 'workspace-write' }], denyRules: [] }), 'utf8')
+flashReply = 'SAFE'
+const denySid = 'deny-args-test'
+const denyAuditBefore = readAuditLog()
+feedToolCall(denySid, 'call-deny-args', 'rm -rf ' + join(cwd, 'scratch'))
+nextCalls = 0
+const denyOut = await approval({
+  agent: { session: { id: denySid, cwd } },
+  toolName: 'bash',
+  callId: 'call-deny-args',
+  reason: '清理临时目录',
+}, nextAllowed)
+assert.equal(denyOut, 'allowed-once')
+assert.equal(nextCalls, 1, 'benign reason + destructive command still goes to a human')
+assert.match(readAuditLog().slice(denyAuditBefore.length), /DENY .*args=\d+B/, 'DENY path saw the real tool arguments')
+
+// D. trustRoots 只认结构化目标路径：正文提到信任根、真实目标在根外时必须转人工
+writeFileSync(allowlistPath, JSON.stringify({ version: 3, shadow: false, trustRoots: [cwd], allowRules: [], denyRules: [] }), 'utf8')
+flashReply = 'RISKY:neutral'
+const trustSid = 'trust-root-test'
+const outsideTarget = join(process.env.DSH_HOME, 'outside-trust.txt')
+writeFileSync(outsideTarget, 'x', 'utf8')
+feedToolCallTool(trustSid, 'call-trust-outside', 'write', { file_path: outsideTarget, content: 'x' })
+nextCalls = 0
+const trustOutside = await approval({
+  agent: { session: { id: trustSid, cwd } },
+  toolName: 'write',
+  callId: 'call-trust-outside',
+  reason: 'escalate sandbox to workspace-write: write ' + outsideTarget + ' (信任根 ' + cwd + ')',
+}, nextAllowed)
+assert.equal(trustOutside, 'allowed-once')
+assert.equal(nextCalls, 1, 'trustRoots ignore justification text; outside target is manual')
+feedToolCallTool(trustSid, 'call-trust-inside', 'write', { file_path: join(cwd, 'trust-inside.txt'), content: 'x' })
+nextCalls = 0
+const trustInside = await approval({
+  agent: { session: { id: trustSid, cwd } },
+  toolName: 'write',
+  callId: 'call-trust-inside',
+  reason: 'escalate sandbox to workspace-write: write ' + join(cwd, 'trust-inside.txt'),
+}, nextAllowed)
+assert.equal(trustInside, 'allowed-once')
+assert.equal(nextCalls, 0, 'trustRoots auto-allow requires the real target inside the root')
+
+// E. 快照：只抄会话内文件、敏感文件跳过、文件权限 0600
+writeFileSync(allowlistPath, JSON.stringify({ version: 3, shadow: false, allowRules: [{ mode: 'workspace-write' }], denyRules: [] }), 'utf8')
+flashReply = 'SAFE'
+const snapSid = 'snapshot-test'
+const envFile = join(cwd, '.env')
+writeFileSync(envFile, 'SECRET=1\n', 'utf8')
+feedToolCallTool(snapSid, 'call-snap-sensitive', 'write', { file_path: envFile, content: 'SECRET=2\n' })
+const envOut = await approval({ agent: { session: { id: snapSid, cwd } }, toolName: 'write', callId: 'call-snap-sensitive', reason: 'escalate sandbox to workspace-write: write ' + envFile }, nextAllowed)
+assert.equal(envOut, 'allowed-once')
+const envEvent = readEvents().filter((ev) => ev.sessionId === snapSid && ev.kind === 'auto').pop()
+assert.ok(envEvent, 'auto event recorded for sensitive write')
+assert.ok(!existsSync(join(dataDir, 'snapshots', String(envEvent.id) + '.json')), 'sensitive file (.env) is not snapshotted')
+const plainFile = join(cwd, 'snap-plain.txt')
+writeFileSync(plainFile, 'v1\n', 'utf8')
+feedToolCallTool(snapSid, 'call-snap-plain', 'write', { file_path: plainFile, content: 'v2\n' })
+const plainOut = await approval({ agent: { session: { id: snapSid, cwd } }, toolName: 'write', callId: 'call-snap-plain', reason: 'escalate sandbox to workspace-write: write ' + plainFile }, nextAllowed)
+assert.equal(plainOut, 'allowed-once')
+const plainEvent = readEvents().filter((ev) => ev.sessionId === snapSid && ev.kind === 'auto').pop()
+const plainSnap = join(dataDir, 'snapshots', String(plainEvent.id) + '.json')
+assert.ok(existsSync(plainSnap), 'in-session file is snapshotted')
+assert.equal(statSync(plainSnap).mode & 0o777, 0o600, 'snapshot file is 0600')
+
+// G. 配置文件损坏 → 隔离 + 降级（自动审批全转人工），绝不静默用默认值覆盖
+writeFileSync(allowlistPath, '{ this is not json', 'utf8')
+const degraded = await callApi('/api/auto-approve/rules', 'GET')
+assert.equal(degraded.json.degraded, true, 'corrupt config puts the plugin in degraded mode')
+assert.ok(String(degraded.json.degradedReason || '').length > 0, 'degraded mode explains why')
+assert.ok(readdirSync(dataDir).some((n) => n.includes('.corrupt-')), 'corrupt config is quarantined, not overwritten')
+flashReply = 'SAFE'
+const degSid = 'degraded-test'
+feedToolCallTool(degSid, 'call-degraded', 'write', { file_path: join(cwd, 'degraded.txt'), content: 'x' })
+nextCalls = 0
+const degOut = await approval({ agent: { session: { id: degSid, cwd } }, toolName: 'write', callId: 'call-degraded', reason: 'escalate sandbox to workspace-write: write ' + join(cwd, 'degraded.txt') }, nextAllowed)
+assert.equal(degOut, 'allowed-once')
+assert.equal(nextCalls, 1, 'degraded mode never auto-approves')
+writeFileSync(allowlistPath, JSON.stringify({ version: 3, allowRules: [], denyRules: [] }), 'utf8')
+const recovered = await callApi('/api/auto-approve/rules', 'GET')
+assert.equal(recovered.json.degraded, false, 'restoring a valid config clears degraded mode')
+
+// H. /revert 只生成能命中的确定性规则；拿不到约束时不生成退化规则
+const originalGetForGateway = ctx.get
+ctx.get = (name) => (name === 'typertGateway' ? { invoke: async () => ({ ok: true }) } : (name === 'connection' ? connectionMock : null))
+const pendingForRevert = readEvents().filter((ev) => ev.sessionId === trustSid && ev.kind === 'manual-pending').pop()
+assert.ok(pendingForRevert && pendingForRevert.targetPath, 'fixture: pending event with structural target')
+const revertOk = await callApi('/api/auto-approve/revert', 'POST', { sessionId: trustSid, eventId: pendingForRevert.id })
+assert.equal(revertOk.status, 200, 'revert delivers the undo instruction')
+const revertRules = (await callApi('/api/auto-approve/rules', 'GET')).json.config.denyRules
+const revertRule = revertRules.find((r) => r.tool === 'write' && r.contains === pendingForRevert.targetPath)
+assert.ok(revertRule, 'revert adds a rule bound to the real target path')
+assert.equal(revertRule.argsContains, true, 'revert rule is a structural path rule')
+assert.ok(!revertRules.some((r) => r.tool === 'write' && !r.contains && !r.commandPattern), 'revert never degrades to a tool-only rule')
+// 无任何确定性约束的事件：撤销成功但不写退化的 tool+mode 规则
+const bareEventId = Math.max(...readEvents().map((ev) => Number(ev.id) || 0)) + 1
+appendFileSync(eventsPath, JSON.stringify({ id: bareEventId, ts: new Date().toISOString(), sessionId: trustSid, tool: 'write', kind: 'manual-pending', justification: '用户说随便改一下' }) + '\n', 'utf8')
+const denyRulesBeforeBare = (await callApi('/api/auto-approve/rules', 'GET')).json.config.denyRules.length
+const revertBare = await callApi('/api/auto-approve/revert', 'POST', { sessionId: trustSid, eventId: bareEventId })
+assert.equal(revertBare.status, 200, 'bare revert still delivers')
+assert.equal((await callApi('/api/auto-approve/rules', 'GET')).json.config.denyRules.length, denyRulesBeforeBare, 'bare revert writes no constraint-free rule')
+ctx.get = originalGetForGateway
+
+// I. 事件文件超过阈值时轮转，避免无限增长
+const filler = JSON.stringify({ id: 0, kind: 'filler', pad: 'x'.repeat(80) }) + '\n'
+appendFileSync(eventsPath, filler.repeat(Math.ceil((21 * 1024 * 1024) / filler.length)), 'utf8')
+nextCalls = 0
+await approval(requestFor('rotate-test'), nextAllowed)
+assert.ok(readdirSync(dataDir).some((n) => /^events\.jsonl\./.test(n)), 'oversized events.jsonl is rotated')
 
 console.log('smoke: ok')

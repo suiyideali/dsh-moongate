@@ -7,6 +7,8 @@
 `dsh-moongate` 是 [`dsh-approval-gate@0.5.0`](https://github.com/suiyideali/dsh-moongate) 的 fork，数据目录与权限预设保持不变。
 
 > 0.9.0 起移除了确认制学习整链（会话记忆、跨会话晋升、签名毕业、自学习、语义复用、两段式判定）与执行止损观察日志；保留下来的规则全部有确定性语义。详见 [v0.9.0 release notes](docs/releases/v0.9.0.md)。
+>
+> 0.9.3 修复了 0.9.2 在 DSH 0.3 上面板接口全线 503、配置写坏后静默重置、快照复制会话外文件等一批问题；详见 [v0.9.3 release notes](docs/releases/v0.9.3.md)。
 
 ## 目录
 
@@ -31,7 +33,7 @@ DSH 默认在越界时把每个操作都弹给你确认。`dsh-moongate` 取中�
 | **判定管道** | `DENY 关键词 → 永久人工 → 只读快速路径 → 项目信任 → 信任目录 → 白名单规则 → Flash（SAFE / 硬类别 / 中立）→ 人工` |
 | **Flash 风险判定** | 安全类操作自动放行；硬类别（删除、凭据、远程/生产、系统、批量）与中立操作转人工；超时重试 1 次后 fail-safe 转人工 |
 | **只读快速路径** | 严格只读的 `git status` / `gh pr view` / `ls` / `cat` / `grep` / `sed -n` 等首次安装即放行；仅限白名单程序、无管道/重定向/命令替换、路径在本次 cwd 内，不写规则/快照 |
-| **白名单规则** | 按 tool / mode / 命令模式（+目录）/ 入参路径 / 说明关键字 / 操作签名匹配；审批页每行可「记住这次操作」，立即生效。`danger-full-access` 规则只接受确定性约束（命令+目录、入参绝对路径、签名），不接受自由文本 |
+| **白名单规则** | 按 tool / mode / 命令模式（+目录）/ 入参路径 / 说明关键字 / 操作签名匹配；审批页每行可「记住这次操作」，立即生效。`danger-full-access` 规则只接受确定性约束（命令+目录、入参**目标路径**、签名），不接受自由文本 |
 | **项目信任** | 对指定项目根目录，放行项目内 `edit`/`write` 与已识别的 test/build 命令；`push`、越界路径仍转人工 |
 | **信任目录** | 配置可写根目录，理由中出现的路径落在根内时直接放行（一次性配置，零点击） |
 | **永久人工** | `denyRules` 命中即转人工；审批时点「拒绝」会自动把该类操作升级为永久人工规则 |
@@ -129,7 +131,7 @@ cd ~/.dsh/profiles/<profile> && pnpm install
 1. 在会话权限下拉选择 **「自动审批（Flash）」**——只对该会话生效，其他会话不受影响。
 2. 正常干活：只读命令、项目内写入、已信任目录与白名单规则直接放行；Flash 判为安全的操作自动放行；不确定与危险操作弹窗给你。
 3. 需要更可控时：
-   - 审批页每行 **「记住这次操作」**：`bash` 按「命令 + 工作目录」写规则，`edit`/`write` 按入参绝对路径写规则（须与模式匹配才命中）；拿不到确定性指纹时直接报错，不会写一条 0 命中的规则。已记住可 **「取消记住」**；
+   - 审批页每行 **「记住这次操作」**：`bash` 按「命令 + 工作目录」写规则，`edit`/`write` 按入参目标路径写规则（正文提到该路径不算命中）；拿不到确定性指纹时直接报错，不会写一条 0 命中的规则。已记住可 **「取消记住」**；
    - **审批 → 设置 → ⑤ 规则库**：搜索、行内编辑、启停、删除、导出、复制证据事件；
    - **审批 → 设置 → ② 白名单 / ③ 永久人工**：手工维护确定性规则；
    - 项目统计行点「信任」：把当前项目加入项目信任。
@@ -159,7 +161,7 @@ flowchart TD
 - **永久人工**：`denyRules` 支持 tool / mode / category / 说明关键字 / 操作签名；命中直接人工，不过 Flash。
 - **只读快速路径**：`readOnly` 命令且所有路径在会话 cwd 内；`cd` 越界记为 `READONLY-OUTSIDE` 转人工。
 - **项目信任**：`projectTrust` 根目录内放行 `edit`/`write` 与已识别 test/build 命令；bash 需命令意图可识别、且非 push/网络等。
-- **信任目录**：`trustRoots` 内的路径出现在理由中即放行。
+- **信任目录**：`trustRoots` 只认结构化目标路径——`edit`/`write` 的入参目标（realpath 后）必须全部落在同一信任根内，`bash` 的命令目录必须在根内且在会话 cwd 内；理由文本里提到根目录不算数。
 - **白名单规则**：`allowRules` 支持 `tool`、`mode`、`contains`、`category`（历史规则）、`signature`（历史规则）。
 - **Flash**：只返回 `SAFE` / `RISKY:<类别>`；SAFE 放行，`RISKY:deletion|credential|remote|system|bulk` 与未知类别一律人工。
 - **拒绝**：人工拒绝时按操作指纹生成 `denyRules` 规则（工具 + 模式 + 类别 + 指纹），下次同类操作直接人工。
@@ -186,9 +188,9 @@ flowchart TD
 | 文件 | 内容 |
 | --- | --- |
 | `allowlist.json` | 配置 + `allowRules` / `denyRules` / `denyKeywords` / `hardCategories` / `trustRoots` / `projectTrust` / `shadow` / `denyEscalate*` |
-| `events.jsonl` | 审批事件（auto / manual-pending / manual-approved / manual-rejected / escalate / shadow-candidate / outcome） |
+| `events.jsonl` | 审批事件（auto / manual-pending / manual-approved / manual-rejected / escalate / shadow-candidate / outcome）；超过 20MB 轮转为 `events.jsonl.<时间戳>`，保留 3 份 |
 | `audit.log` | 逐条判定审计（DENY / ALLOW / PROJECT / TRUST / READONLY / RISKY / MANUAL / OUTCOME / DENYRULE / CONFIG …） |
-| `snapshots/` | 越界写操作的内容快照（用于回滚与证据） |
+| `snapshots/` | 自动放行写操作的内容快照（用于回滚与证据）：只抄会话 cwd 内、非敏感（`.env`/`id_rsa`/`.ssh` 等跳过）的文件，目录 0700、文件 0600，超过 14 天自动清理 |
 
 0.9.0 不再读写 `learning.json` / `memory.json`；旧文件可以保留，不影响运行，也可以删除。
 
@@ -196,21 +198,22 @@ flowchart TD
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/auto-approve/rules` | 返回 `{ warnings, config, predefined, setup }` |
-| POST | `/api/auto-approve/rules` | `{ op, kind, value }`：set / add / remove / revert；数值类支持 `judgeTimeoutMs`、`denyEscalateConsecutive`、`denyEscalateTotal`。规则写入受校验：`danger-full-access` 需确定性约束 |
+| GET | `/api/auto-approve/rules` | 返回 `{ warnings, degraded, degradedReason, config, predefined, setup }`；配置损坏被隔离时 `degraded:true` |
+| POST | `/api/auto-approve/rules` | `{ op, kind, value }`：set / add / remove / revert；数值类支持 `judgeTimeoutMs`、`denyEscalateConsecutive`、`denyEscalateTotal`；`kind:'judgeModel'` 可指定判定模型（`{provider,model}`，`remove` 恢复默认）。规则写入受校验：`danger-full-access` 需确定性约束 |
 | GET | `/api/auto-approve/events?session=…` | 会话审批事件 |
 | GET | `/api/auto-approve/project-stats` | 按 cwd 聚合的审批统计 |
 | GET/POST | `/api/auto-approve/setup` | 检测 / 一键写入权限预设 |
 
 ## 安全边界
 
-- **插件接口只服务本页**：所有 `/api/auto-approve/*` 路由经过同源准入（Host/Origin 围栏 + 浏览器签名 cookie），`curl` 等无凭据请求返回 401；规则写入因此不能被网页或本地脚本跨站伪造。
+- **插件接口只服务本页**：所有 `/api/auto-approve/*` 路由经过宿主准入——DSH 0.3+ 用 `connection.admit()`（Host/Origin 围栏 + 浏览器签名 cookie），DSH 0.2 兼容 `connection.requestRejection()`；两者都不可用时回落本地 loopback 围栏（仍拒绝跨站/外域请求）。`curl` 等无凭据请求返回 401/403，准入判定抛错返回 500，绝不裸放行。规则写入因此不能被网页或本地脚本跨站伪造。
 
 - **危险类别永不自动放行**：删除、凭据、远程/生产、系统、批量，无论 Flash 返回什么。
 - **拒绝从严**：提取不到指纹时，拒绝会拦掉同类全部操作。
 - **fail-safe**：Flash 超时、异常、输出无法解析都转人工。
 - **Shadow 无学习副作用**：观察期不写规则、不写计数、不生成快照。
-- **快照只增不改**：自动放行不生成快照；快照目录不会自动清理，需要时手动删。
+- **快照最小化**：只抄会话 cwd 内、非敏感文件，文件 0600、目录 0700，超过 14 天自动清理；会话外文件（含凭据目录）不复制。
+- **配置损坏不静默重置**：`allowlist.json` 解析失败时隔离为 `allowlist.json.corrupt-<时间戳>` 并进入降级模式（自动审批全部转人工），修复配置后自动恢复；写入走临时文件 + rename，避免写坏。
 
 ## 从 0.8 升级
 
