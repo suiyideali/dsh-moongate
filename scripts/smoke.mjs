@@ -1,7 +1,7 @@
 // Smoke tests for the dsh-approval-gate fork.
 // Runs without DSH: uses a temporary DSH_HOME so the plugin's top-level
 // config initialization cannot touch the real profile.
-import { mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync, appendFileSync, symlinkSync } from 'node:fs'
+import { mkdtempSync, readFileSync, existsSync, mkdirSync, writeFileSync, readdirSync, appendFileSync, symlinkSync, realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
@@ -63,6 +63,8 @@ let flashQueue = []
 let lastPrompt = ''
 const handlers = new Map()
 const routes = new Map()
+// 准入由宿主的 connection.requestRejection 决定；测试里用可控返回值模拟
+let admissionRejection = undefined
 const ctx = {
   llm: {
     stream: async function* (req) {
@@ -73,7 +75,7 @@ const ctx = {
     }
   },
   permissionPresets: { current: () => 'auto-approve' },
-  get: () => null,
+  get: (name) => (name === 'connection' ? { requestRejection: () => admissionRejection } : null),
   on: (name, fn) => { handlers.set(name, fn); return () => {} },
   effect: (fn) => { const dispose = fn(); return () => { if (typeof dispose === 'function') dispose() } },
   timeout: () => new Promise(() => {}),
@@ -109,23 +111,33 @@ const callApi = async (path, method, body) => {
   return { status, text, json: text ? JSON.parse(text) : null }
 }
 
-// 准入围栏：没有浏览器 Host/Origin 事实的请求必须被拒（DNS rebinding / 本地脚本）
-const probeFence = async (headers) => {
+// 准入：必须经宿主 connection.requestRejection；服务缺失或抛错时 fail-closed
+const probeFence = async () => {
   const handler = routes.get('/api/auto-approve/rules')
   const req = new EventEmitter()
   req.method = 'GET'
   req.url = '/api/auto-approve/rules'
-  req.headers = headers
+  req.headers = {}
   process.nextTick(() => req.emit('end'))
   let status = 0
   const res = { writeHead: (code) => { status = code }, end: () => {} }
   await handler(req, res)
   return status
 }
-assert.equal(await probeFence({}), 403, 'no Host header is refused')
-assert.equal(await probeFence({ host: 'evil.example' }), 403, 'non-loopback Host is refused')
-assert.equal(await probeFence({ host: '127.0.0.1:1234', 'sec-fetch-site': 'cross-site' }), 403, 'cross-site request is refused')
-assert.equal(await probeFence({ host: '127.0.0.1:1234', origin: 'http://evil.example' }), 403, 'foreign Origin is refused')
+assert.equal(await probeFence(), 200, 'sanctioned admission allows the panel request')
+admissionRejection = 401
+assert.equal(await probeFence(), 401, 'host rejection status is propagated')
+admissionRejection = 403
+assert.equal(await probeFence(), 403, 'cross-site rejection status is propagated')
+admissionRejection = undefined
+const originalGet = ctx.get
+ctx.get = () => null
+assert.equal(await probeFence(), 503, 'missing connection service fails closed')
+ctx.get = () => { throw new Error('boom') }
+assert.equal(await probeFence(), 503, 'connection lookup error fails closed')
+ctx.get = () => ({ requestRejection: () => { throw new Error('boom') } })
+assert.equal(await probeFence(), 500, 'requestRejection exception fails closed')
+ctx.get = originalGet
 
 // 一键配置权限预设必须写入当前 profile（desktop），而不是硬编码的 profiles/web。
 const setupBefore = await callApi('/api/auto-approve/setup', 'GET')
@@ -702,5 +714,44 @@ await callApi('/api/auto-approve/counters-reset', 'POST', { sessionId: 'esc-test
 const escReset = await callApi('/api/auto-approve/counters?sessionId=esc-test', 'GET')
 assert.equal(escReset.json.consecutive, 0, 'counters reset clears consecutive')
 assert.equal(escReset.json.total, 0, 'counters reset clears total')
+
+// 路径规则只认结构化目标路径：正文提到该路径不得命中（防模型可控内容触发规则）
+const safeTarget = join(cwd, 'remembered-target.txt')
+writeFileSync(safeTarget, 'x', 'utf8')
+const realSafeTarget = realpathSync(safeTarget)
+writeFileSync(allowlistPath, JSON.stringify({
+  version: 3,
+  allowRules: [{ tool: 'write', mode: 'workspace-write', contains: realSafeTarget, argsContains: true, description: 'path rule' }]
+}), 'utf8')
+flashReply = 'RISKY:neutral'
+const pathSid = 'path-rule-test'
+feedToolCallTool(pathSid, 'call-mention', 'write', { file_path: join(cwd, 'other.txt'), content: 'mentions ' + realSafeTarget })
+nextCalls = 0
+const mentionOut = await approval({
+  agent: { session: { id: pathSid, cwd } },
+  toolName: 'write',
+  callId: 'call-mention',
+  reason: 'escalate sandbox to workspace-write: write ' + join(cwd, 'other.txt'),
+}, nextAllowed)
+assert.equal(mentionOut, 'allowed-once')
+assert.equal(nextCalls, 1, 'content mentioning a remembered path does not auto-allow')
+feedToolCallTool(pathSid, 'call-target', 'write', { file_path: safeTarget, content: 'x' })
+nextCalls = 0
+const targetOut = await approval({
+  agent: { session: { id: pathSid, cwd } },
+  toolName: 'write',
+  callId: 'call-target',
+  reason: 'escalate sandbox to workspace-write: write ' + safeTarget,
+}, nextAllowed)
+assert.equal(targetOut, 'allowed-once')
+assert.equal(nextCalls, 0, 'matching structured target path auto-allows via rule')
+
+// 记住：从事件的结构化目标路径生成规则，并过 /rules 同一套校验
+const pendingPathEvent = readEvents().filter((ev) => ev.sessionId === pathSid && ev.kind === 'manual-pending').pop()
+assert.ok(pendingPathEvent && String(pendingPathEvent.targetPath || '').startsWith('/'), 'event records structural target path')
+const rememberedPath = await callApi('/api/auto-approve/remember', 'POST', { eventId: pendingPathEvent.id })
+assert.equal(rememberedPath.status, 200, 'remember builds a rule from structural target path')
+assert.equal(rememberedPath.json.rule.argsContains, true, 'remembered rule uses path fingerprint')
+assert.ok(rememberedPath.json.rule.contains.startsWith('/'), 'remembered rule stores an absolute path')
 
 console.log('smoke: ok')

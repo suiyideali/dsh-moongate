@@ -43,46 +43,34 @@ const AUDIT_PATH = join(DATA_DIR, 'audit.log')
 const EVENTS_PATH = join(DATA_DIR, 'events.jsonl')
 
 // ---- 请求准入：插件路由不经过宿主 /api 传输，必须自行校验来源与浏览器会话 ----
-// 复用宿主 connection 服务的判定（含 --trusted-host 与浏览器会话校验）；
-// 服务缺失/调用失败时回落到与宿主一致的 loopback-only 围栏，绝不“缺服务就放行”。
-const LOOPBACK_IPV4 = /^127(?:\.\d{1,3}){3}$/
-function parseAuthority(value) {
-  if (typeof value !== 'string' || value === '') return undefined
-  try { return new URL('http://' + value) } catch { return undefined }
-}
-function isLoopbackAuthority(authority) {
-  const name = authority.hostname
-  if (name === 'localhost' || name === '[::1]') return true
-  return LOOPBACK_IPV4.test(name) && name.split('.').every((part) => Number(part) <= 255)
-}
-let warnedConnectionFence = false
+// 强制复用宿主 connection 服务（Host/Origin 围栏 + 浏览器签名 cookie）。
+// 服务缺失或判定抛错时拒绝服务（fail-closed）：宁可面板不可用，也不降级成裸放行。
+let warnedMissingConnection = false
 function connectionAdmission(api, req) {
+  let connection
   try {
-    const connection = api && typeof api.get === 'function' ? api.get('connection') : undefined
-    if (!connection || typeof connection.requestRejection !== 'function') return { applied: false }
-    return { applied: true, rejection: connection.requestRejection(req) }
+    connection = api && typeof api.get === 'function' ? api.get('connection') : undefined
   } catch (error) {
-    if (!warnedConnectionFence) {
-      warnedConnectionFence = true
-      console.warn(`[${NAME}] connection.requestRejection 不可用，回落本地准入围栏`, error)
+    console.warn(`[${NAME}] 读取 connection 服务失败，拒绝请求`, error)
+    return { rejection: 503 }
+  }
+  if (!connection || typeof connection.requestRejection !== 'function') {
+    if (!warnedMissingConnection) {
+      warnedMissingConnection = true
+      console.warn(`[${NAME}] connection 服务不可用，插件接口拒绝服务（503）`)
     }
-    return { applied: false }
+    return { rejection: 503 }
+  }
+  try {
+    const rejection = connection.requestRejection(req)
+    return { rejection: typeof rejection === 'number' ? rejection : undefined }
+  } catch (error) {
+    console.warn(`[${NAME}] connection.requestRejection 抛出异常，拒绝该请求`, error)
+    return { rejection: 500 }
   }
 }
 function requestAdmission(api, req) {
-  const headers = (req && req.headers) || {}
-  const deployment = connectionAdmission(api, req)
-  if (deployment.applied) return deployment.rejection
-  const hostUrl = parseAuthority(headers.host)
-  if (hostUrl === undefined || !isLoopbackAuthority(hostUrl)) return 403
-  if (headers['sec-fetch-site'] === 'cross-site') return 403
-  const origin = headers.origin
-  if (origin !== undefined) {
-    let originUrl
-    try { originUrl = new URL(origin) } catch { return 403 }
-    if (originUrl.host !== hostUrl.host) return 403
-  }
-  return undefined
+  return connectionAdmission(api, req).rejection
 }
 // 所有插件路由统一经此注册：先过准入，再交给业务 handler。
 function guardRoute(api, registration) {
@@ -106,6 +94,8 @@ function guardRoute(api, registration) {
 // 事件 id 单调递增且文件只追加，因此缓存已解析事件、按 inode+size 判断是否要补读即可。
 let eventsCache = { ino: -1, size: -1, events: [], carry: '' }
 const EVENTS_CACHE_MAX = 20000
+// 事件缓存被截断时对外暴露标记：统计/增量游标只覆盖最近 N 条，不能假装看全了
+let eventsCacheTruncated = false
 function readAllEvents() {
   let st
   try { st = statSync(EVENTS_PATH) } catch {
@@ -144,22 +134,15 @@ function readAllEvents() {
     try { parsed.push(JSON.parse(trimmed)) } catch { /* 跳过坏行 */ }
   }
   let merged = eventsCache.events.concat(parsed)
-  if (merged.length > EVENTS_CACHE_MAX) merged = merged.slice(-EVENTS_CACHE_MAX)
+  if (merged.length > EVENTS_CACHE_MAX) {
+    merged = merged.slice(-EVENTS_CACHE_MAX)
+    eventsCacheTruncated = true
+  }
   eventsCache = { ino: st.ino, size: st.size, events: merged, carry }
   return merged
 }
 
 // 从工具入参里提取绝对路径（remember 的 edit/write 规则指纹）
-function extractArgsPath(argsText) {
-  const text = String(argsText || '')
-  if (!text) return ''
-  const matches = text.match(/(?:~|\/)[A-Za-z0-9._\-\/]{6,}/g) || []
-  const picked = matches
-    .map((m) => m.replace(/[.]+$/, ''))
-    .filter((m) => m.length >= 8)
-    .sort((a, b) => b.length - a.length)[0]
-  return picked || ''
-}
 function isRemembered(ev) {
   const rules = config.allowRules || []
   for (const r of rules) {
@@ -492,6 +475,11 @@ function recordApprovalEvent(sessionId, toolName, mode, reason, justification, v
   if (o.consecutive !== undefined) ev.consecutive = o.consecutive
   if (o.total !== undefined) ev.total = o.total
   if (o.args) ev.args = String(o.args).slice(0, 600)
+  {
+    // 结构化目标路径：供「记住」与路径规则匹配，避免从截断后的参数串里猜路径
+    const targets = structuredTargetPaths(o.args)
+    if (targets.length === 1) ev.targetPath = realPathForCheck(resolveAbsPath(targets[0], o.cwd ? String(o.cwd) : ''))
+  }
   if (o.category) ev.category = o.category
   // cwd：审批时的会话工作目录（供按项目/目录统计；旧事件没有这个字段）
   if (o.cwd) ev.cwd = String(o.cwd).slice(0, 500)
@@ -1091,6 +1079,33 @@ function parseToolArgs(text) {
   } catch { return null }
 }
 
+// 结构化目标路径：只读入参里 path/file_path 等字段，绝不从正文/内容里猜路径。
+function structuredTargetPaths(argsText) {
+  const obj = parseToolArgs(argsText)
+  const out = []
+  if (!obj || typeof obj !== 'object') return out
+  for (const key of ['path', 'file_path', 'filePath', 'target', 'file', 'notebook_path']) {
+    const v = obj[key]
+    if (typeof v === 'string' && v.trim()) out.push(v.trim())
+  }
+  if (Array.isArray(obj.files)) {
+    for (const f of obj.files) {
+      if (typeof f === 'string' && f.trim()) out.push(f.trim())
+      else if (f && typeof f === 'object') {
+        const v = f.path || f.file_path
+        if (typeof v === 'string' && v.trim()) out.push(v.trim())
+      }
+    }
+  }
+  return out
+}
+// 规则匹配用的目标路径（绝对、realpath 归一）；没有结构化路径时为空数组。
+function targetPathsForMatch(argsText, sessionCwd) {
+  return structuredTargetPaths(argsText)
+    .map((p) => realPathForCheck(resolveAbsPath(p, sessionCwd || '')))
+    .filter(Boolean)
+}
+
 function realPathForCheck(p) {
   const abs = String(p || '')
   if (!abs) return abs
@@ -1302,7 +1317,7 @@ function opSignature(toolName, mode, justification) {
 function matchRule(rules, toolName, mode, category, justification, commandCtx, opts) {
   const list = rules || []
   const j = String(justification || '').toLowerCase()
-  const argsText = String((opts && opts.argsText) || '').toLowerCase()
+  const targets = ((opts && opts.targetPaths) || []).map((p) => String(p || '').toLowerCase())
   for (const rule of list) {
     if (rule.disabled === true) continue
     if (rule.tool && rule.tool !== toolName) continue
@@ -1318,10 +1333,10 @@ function matchRule(rules, toolName, mode, category, justification, commandCtx, o
     if (rule.signature && rule.signature !== opSignature(toolName, mode, justification)) continue
     if (rule.contains) {
       const needle = String(rule.contains).toLowerCase()
-      const inJustification = j.includes(needle)
-      // 记住的 edit/write 规则用入参路径做指纹：入参里出现该绝对路径即算命中
-      const inArgs = rule.argsContains === true && needle.length >= 8 && argsText.includes(needle)
-      if (!inJustification && !inArgs) continue
+      if (rule.argsContains === true) {
+        // 记住的文件路径规则：只认入参里的目标路径（精确相等），不认描述/正文出现该路径
+        if (!targets.includes(needle)) continue
+      } else if (!j.includes(needle)) continue
     }
     return rule
   }
@@ -1559,7 +1574,7 @@ export default {
               }
             } catch { /* events 文件不存在：返回空 */ }
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
-            res.end(JSON.stringify({ events }))
+            res.end(JSON.stringify({ events, truncated: eventsCacheTruncated }))
           },
         })
         console.log(`[${NAME}] 事件 API 已注册：/api/auto-approve/events`)
@@ -1583,7 +1598,7 @@ export default {
             try { events = readAllEvents() } catch { /* 文件不存在：返回空 */ }
             const stats = aggregateProjectStats(events)
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
-            res.end(JSON.stringify(Object.assign({ ok: true }, stats)))
+            res.end(JSON.stringify(Object.assign({ ok: true, eventsTruncated: eventsCacheTruncated }, stats)))
           },
         })
         console.log(`[${NAME}] 项目统计 API 已注册：/api/auto-approve/project-stats`)
@@ -1679,14 +1694,17 @@ export default {
                 const cwd = String(event.cwd || '')
                 if (pattern && cwd) rule = Object.assign({}, base, { commandPattern: pattern, cwdPrefix: cwd })
               } else {
-                const path = extractArgsPath(event.args)
-                if (path) rule = Object.assign({}, base, { contains: path, argsContains: true })
+                const targetPath = String(event.targetPath || '')
+                if (targetPath.startsWith('/')) rule = Object.assign({}, base, { contains: targetPath, argsContains: true })
               }
               if (!rule) {
                 const fingerprint = rememberFingerprint(justification)
                 if (!fingerprint) return send(400, { ok: false, error: '该操作缺少可定位的命令意图或路径，无法生成能稳定命中的规则' })
                 rule = Object.assign({}, base, { contains: fingerprint })
               }
+              // 与 /rules 共用同一套校验：记住的规则也必须满足确定性约束
+              const invalidRule = validateRuleEdit(rule, 'allowRules', null)
+              if (invalidRule) return send(400, { ok: false, error: invalidRule })
               if (rule.mode === 'danger-full-access' && !rule.commandPattern && rule.argsContains !== true && !rule.signature) {
                 return send(400, { ok: false, error: 'danger-full-access 操作必须能生成确定性规则（命令意图或绝对路径）才能记住' })
               }
@@ -2165,17 +2183,21 @@ export default {
         // 只从真实 tool 入参提炼可复用的安全命令意图；不可识别/不安全的命令一律 null。
         const commandCtx = commandIntent(toolName, callInfo && callInfo.arguments ? callInfo.arguments : '', sessionCwd)
         const commandPattern = commandCtx ? commandCtx.pattern : ''
+        // cd 前缀的命令用真实生效 cwd 记账与匹配（否则记住的规则永远 0 命中）
+        const effectiveCwd = (commandCtx && commandCtx.cwd) ? commandCtx.cwd : sessionCwd
+        // 规则匹配只认结构化目标路径（来自工具入参的 path 字段）
+        const matchTargets = targetPathsForMatch(judgeArgs, sessionCwd)
         // Shadow 模式：命中“本可自动放行”时只记录候选，仍转人工；不写规则/学习/快照
         const shadowMode = config.shadow === true
         // 转人工统一处理：记录 pending → 交下游（web answerer）→ 记录终态事件（关闭提示条）
         const forwardToHuman = async (sid, tName, tMode, rsn, jst, cat, why) => {
-          recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-pending', { kind: 'manual-pending', category: cat || '', path: why, args: judgeArgs, cwd: sessionCwd, commandPattern })
+          recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-pending', { kind: 'manual-pending', category: cat || '', path: why, args: judgeArgs, cwd: effectiveCwd, commandPattern })
           const out = await next()
           recordOutcome(sid, tName, tMode, rsn, jst, cat, out, sessionCwd)
           if (out === 'allowed-once') {
-            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-approved', { kind: 'manual-approved', category: cat || '', path: why, args: judgeArgs, cwd: sessionCwd, commandPattern })
+            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-approved', { kind: 'manual-approved', category: cat || '', path: why, args: judgeArgs, cwd: effectiveCwd, commandPattern })
           } else if (out === 'rejected') {
-            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-rejected', { kind: 'manual-rejected', category: cat || '', path: why, args: judgeArgs, cwd: sessionCwd, commandPattern })
+            recordApprovalEvent(sid, tName, tMode, rsn, jst, 'manual-rejected', { kind: 'manual-rejected', category: cat || '', path: why, args: judgeArgs, cwd: effectiveCwd, commandPattern })
           }
           return out
         }
@@ -2185,7 +2207,7 @@ export default {
         const shadowForward = async (sid, tName, tMode, rsn, jst, cat, path) => {
           recordApprovalEvent(sid, tName, tMode, rsn, jst, 'shadow-candidate', {
             kind: 'shadow-candidate', category: cat || '', path, wouldPath: path,
-            args: judgeArgs, cwd: sessionCwd, commandPattern
+            args: judgeArgs, cwd: effectiveCwd, commandPattern
           })
           audit(`SHADOW  ${tName} mode=${tMode || 'none'} would=${path} → 人工`)
           return forwardToHuman(sid, tName, tMode, rsn, jst, cat, 'shadow-mode')
@@ -2199,7 +2221,7 @@ export default {
 
         // 显式“永久人工”规则优先于只读快速路径（Deny 永远不能被便捷路径绕过）。
         // 这里忽略 category 做一次前置匹配，确保带 category 的显式 deny 规则也能拦截便捷路径。
-        if (matchRule(config.denyRules, toolName, mode, null, justification, commandCtx, { ignoreCategory: true, argsText: judgeArgs })) {
+        if (matchRule(config.denyRules, toolName, mode, null, justification, commandCtx, { ignoreCategory: true, argsText: judgeArgs, targetPaths: matchTargets })) {
           audit(`DENYRULE ${toolName} mode=${mode || 'none'} → 人工`)
           return forwardToHuman(sessionId, toolName, mode, reason, justification, '', 'deny-rule')
         }
@@ -2215,7 +2237,7 @@ export default {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'readonly')
           audit(`READONLY ${toolName} mode=${mode || 'none'} cmd=${commandCtx.pattern} cwd=${commandCtx.cwd}`)
           recordAutoAllow(sessionId, toolName, mode, reason, justification, 'readonly', {
-            path: 'readonly', args: judgeArgs, cwd: sessionCwd, commandPattern, readOnly: true
+            path: 'readonly', args: judgeArgs, cwd: effectiveCwd, commandPattern, readOnly: true
           })
           return 'allowed-once'
         }
@@ -2227,7 +2249,7 @@ export default {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'project-trust')
           audit(`PROJECT ${toolName} mode=${mode || 'none'} root=${projectRoot} cmd=${commandCtx ? commandCtx.pattern : ''}`)
           recordAutoAllow(sessionId, toolName, mode, reason, justification, 'project-trust', {
-            baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern,
+            baseDir: sessionCwd, args: judgeArgs, cwd: effectiveCwd, commandPattern,
             projectRoot, path: 'project-trust'
           })
           return 'allowed-once'
@@ -2238,17 +2260,17 @@ export default {
         if (trustedRoot) {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'trust')
           audit(`TRUST   ${toolName} mode=${mode || 'none'} root=${trustedRoot}`)
-          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'trust', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
+          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'trust', { baseDir: sessionCwd, args: judgeArgs, cwd: effectiveCwd, commandPattern })
           return 'allowed-once'
         }
 
         // 2. 白名单层：命中规则 → 直接放行（确定性，不过 flash）
-        const matchedRule = matchRule(config.allowRules, toolName, mode, null, justification, commandCtx, { argsText: judgeArgs })
+        const matchedRule = matchRule(config.allowRules, toolName, mode, null, justification, commandCtx, { argsText: judgeArgs, targetPaths: matchTargets })
         if (matchedRule) {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'rule')
           touchRuleHit(matchedRule)
           audit(`ALLOW   ${toolName} mode=${mode || 'none'} (rule: ${matchedRule.description || 'matched'}${matchedRule.contains ? ',contains=' + matchedRule.contains : ''}${matchedRule.commandPattern ? ',command=' + matchedRule.commandPattern : ''},hit=${matchedRule.hitCount || 0})`)
-          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'rule', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
+          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'rule', { baseDir: sessionCwd, args: judgeArgs, cwd: effectiveCwd, commandPattern })
           return 'allowed-once'
         }
 
@@ -2258,7 +2280,7 @@ export default {
         if (verdict === 'safe') {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'flash-safe')
           audit(`ALLOW   ${toolName} mode=${mode || 'none'} (flash-safe${timedOut ? '，重试后' : ''})`)
-          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'flash-safe', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
+          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'flash-safe', { baseDir: sessionCwd, args: judgeArgs, cwd: effectiveCwd, commandPattern })
           return 'allowed-once'
         }
 
@@ -2284,7 +2306,7 @@ export default {
         }
 
         // 4d. denyRules 命中（此前用户裁决拒绝过的 key）→ 直接转人工（拒绝优先于沉淀）
-        if (matchRule(config.denyRules, toolName, mode, cat, justification, commandCtx, { ignoreCategory: true, argsText: judgeArgs })) {
+        if (matchRule(config.denyRules, toolName, mode, cat, justification, commandCtx, { ignoreCategory: true, argsText: judgeArgs, targetPaths: matchTargets })) {
           audit(`DENYRULE ${toolName} mode=${mode || 'none'} category=${cat} → 人工 | ${reason.slice(0, 120)}`)
           return forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'deny-rule')
         }
@@ -2302,7 +2324,7 @@ export default {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, cat, 'learned')
           touchRuleHit(learnedRule)
           audit(`ALLOW   ${toolName} mode=${mode || 'none'} (rule: ${learnedRule.description || '沉淀规则'}${learnedRule.contains ? ',contains=' + learnedRule.contains : ''},hit=${learnedRule.hitCount || 0})`)
-          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'learned', { baseDir: sessionCwd, args: judgeArgs, cwd: sessionCwd, commandPattern })
+          recordAutoAllow(sessionId, toolName, mode, reason, justification, 'learned', { baseDir: sessionCwd, args: judgeArgs, cwd: effectiveCwd, commandPattern })
           return 'allowed-once'
         }
 

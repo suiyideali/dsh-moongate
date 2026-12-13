@@ -104,10 +104,25 @@
 
 | 改动 | 位置 | 说明 |
 | --- | --- | --- |
-| 接口准入 | `src/index.mjs` `requestAdmission` / `guardRoute` | 12 个 `/api/auto-approve/*` 路由统一过同源准入：优先复用宿主 `connection.requestRejection`（Host/Origin 围栏 + 浏览器签名 cookie），服务缺失时回落 loopback 围栏。此前 `curl POST /rules` 可无鉴权写入 `danger-full-access` 规则并整类放行；现在无凭据请求 401 |
+| 接口准入 | `src/index.mjs` `requestAdmission` / `guardRoute` | 12 个 `/api/auto-approve/*` 路由统一过同源准入：优先复用宿主 `connection.requestRejection`（Host/Origin 围栏 + 浏览器签名 cookie），服务缺失或判定抛错时 fail-closed（503/500），不再回落手写围栏。此前 `curl POST /rules` 可无鉴权写入 `danger-full-access` 规则并整类放行；现在无凭据请求 401 |
 | 规则写入收紧 | `validateRuleEdit` | `danger-full-access` 只接受确定性约束：`commandPattern`+`cwdPrefix`、入参绝对路径 + `argsContains:true`、或 `signature`；自由文本 `contains` 一律拒绝（错误提示指向按钮） |
 | 失败可诊断 | `withRetry` / `judgeWithFlash` / `FAILED` 审计 | 记录 `failKind`（timeout/exception）、重试次数与耗时；审计行追加 `attempts/kind/took ms/args 长度`，用于判断 Flash 超时率 |
-| 记住写入确定性规则 | `/remember`、`matchRule` | `bash` 用命令+工作目录生成 `commandPattern`/`cwdPrefix`；`edit`/`write` 用入参绝对路径生成 `contains`+`argsContains`；都拿不到时报错，不再写 0 命中规则。`matchRule` 对 `argsContains` 规则要求工具匹配 + 入参含该路径 |
+| 记住写入确定性规则 | `/remember`、`matchRule` | `bash` 用命令+工作目录生成 `commandPattern`/`cwdPrefix`；`edit`/`write` 用入参绝对路径生成 `contains`+`argsContains`；都拿不到时报错，不再写 0 命中规则。`matchRule` 对 `argsContains` 规则要求工具匹配 + 入参**目标路径**等于该路径（不做全文子串匹配） |
 | 读取优化 | `readAllEvents`、`audit`、`client.js` | `events.jsonl` 由全量重读改为按 inode+size 增量尾部读（含半行 carry）；`audit.log` 超 10MB 轮转保留 3 份；客户端事件轮询合并并发请求，提示条降到 3s 且隐藏页暂停 |
 
 smoke 新增：无 Host / 非 loopback Host / 跨站 / 外域 Origin 四类拒绝断言；`danger-full-access` 规则缺 tool、自由文本、非布尔 `argsContains` 被拒，命令+目录与绝对路径被接受。
+
+## 4. v0.9.2：堵住内容触发路径与并发污染（2026-12-13）
+
+复核 v0.9.1 后发现 `argsContains` 仍用「整个工具入参串 `includes`」匹配：文件正文/old_string 里出现被记住的路径即可命中，模型可借可控内容让 `danger-full-access` 写操作走规则放行。v0.9.2 修正如下：
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| 目标路径精确匹配 | `structuredTargetPaths` / `targetPathsForMatch` / `matchRule` | 只从入参结构化路径字段（`path`/`file_path`/`files[]` 等）取目标并 realpath 归一；`argsContains` 规则改为「目标路径 === 规则路径」，正文提到路径不再命中 |
+| 记住不再猜路径 | `/remember`、事件记录 | 事件记录 `targetPath`（从结构化入参解析，单目标时），`/remember` 直接使用并经 `validateRuleEdit` 校验；不再从截断 600B 的 args 正则猜最长的类路径字符串 |
+| 准入 fail-closed | `connectionAdmission` | 宿主 `connection.requestRejection` 缺失返回 503、抛错返回 500，删除 loopback 回落；与宿主可信 host/绑定地址判定完全一致 |
+| 有效工作目录 | approval handler | 规则匹配与事件记录使用 `cd` 后的有效 cwd（`commandCtx.cwd`），不再一律用会话 cwd |
+| 事件缓存截断可见 | `readAllEvents` / `/events` / `/project-stats` | 超过 20000 条截断时返回 `truncated`/`eventsTruncated`，不静默 |
+| 客户端并发 | `client.js` | `fetchEvents` 返回数组副本（提示条与审查面板互不污染）、全量排序不改原数组、inflight 15s 兜底超时 |
+
+smoke 新增：准入 200/401/403/503（缺服务、取服务抛错）/500（判定抛错）；正文提到记住路径不命中、目标路径命中自动放行；`/remember` 用事件 `targetPath` 生成 `argsContains` 规则。

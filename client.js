@@ -430,11 +430,14 @@ window.__ModuleLoader__.load({
         if (!r.ok) throw new Error('HTTP ' + r.status)
         return r.json()
       }).then(function (data) {
-        return (data && Array.isArray(data.events)) ? data.events : []
+        // 每次返回副本：提示条与审查面板会各自排序/遍历，共享同一数组会互相污染
+        return (data && Array.isArray(data.events)) ? data.events.slice() : []
       })
       const done = function () { setTimeout(function () { if (evInflight.get(key) === promise) evInflight.delete(key) }, 800) }
       promise.then(done, function () { evInflight.delete(key) })
       evInflight.set(key, promise)
+      // 兜底：请求挂死时不让 key 永久占位，后续轮询可以重新发起
+      setTimeout(function () { if (evInflight.get(key) === promise) evInflight.delete(key) }, 15000)
       return promise
     }
 
@@ -929,7 +932,7 @@ window.__ModuleLoader__.load({
             if (!alive) return
             const maxId = evs.reduce(function (m, ev) { return Math.max(m, Number(ev.id) || 0) }, 0)
             if (full) {
-              evs.sort(function (a, b) { return b.id - a.id }) // 时间倒序：最新在最上面
+              evs = evs.slice().sort(function (a, b) { return b.id - a.id }) // 时间倒序：最新在最上面（不改共享数组）
               lastIdRef.current = maxId
               setEvents(evs)
             } else if (evs.length > 0) {
