@@ -188,7 +188,7 @@ flowchart TD
 | 文件 | 内容 |
 | --- | --- |
 | `allowlist.json` | 配置 + `allowRules` / `denyRules` / `denyKeywords` / `hardCategories` / `trustRoots` / `projectTrust` / `shadow` / `denyEscalate*` |
-| `events.jsonl` | 审批事件（auto / escalate / manual-pending / manual-approved / manual-rejected / shadow-candidate）；不轮转，启动时增量加载最近 20000 条，超出时 `/api/auto-approve/events` 返回 `truncated:true` |
+| `events.jsonl` | 审批事件（auto / escalate / manual-pending / manual-approved / manual-rejected / shadow-candidate）；超过 20MB 轮转为 `events.jsonl.<时间戳>`，保留 3 份；按需增量读取，内存最多缓存最近 20000 条，超出时 `/api/auto-approve/events` 返回 `truncated:true` |
 | `audit.log` | 逐条判定审计（DENY / ALLOW / PROJECT / TRUST / READONLY / RISKY / MANUAL / OUTCOME / DENYRULE / CONFIG / FAILED / DEGRADED …）；超过 10MB 轮转为 `audit.log.<时间戳>`，保留 3 份；判定失败记 `FAILED … attempts= kind= took=` |
 | `snapshots/` | 自动放行写操作的内容快照（用于回滚与证据）：只抄会话 cwd 内、非敏感（`.env`/`id_rsa`/`.ssh` 等跳过）的文件，目录 0700、文件 0600，超过 14 天自动清理 |
 
