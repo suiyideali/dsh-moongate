@@ -99,3 +99,15 @@
 | 人工拒绝升级 | 0 次人工拒绝 → 保留但改为无计数：拒绝时按指纹写入 `denyRules`，下次直接人工 | 保留（简化实现） |
 
 保留并验证：Flash 判定、硬类别、DENY 关键词、白名单/记住、`trustRoots`、`projectTrust`、`denyRules`、`denyEscalate*`、Shadow、只读快速路径、快照、审计与仪表盘。旧 `allowRules` 中带 `category`/`signature` 的规则仍走「历史沉淀规则」分支生效。
+
+## 3. v0.9.1：接口准入、确定性规则与读取性能（2026-12-13）
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| 接口准入 | `src/index.mjs` `requestAdmission` / `guardRoute` | 12 个 `/api/auto-approve/*` 路由统一过同源准入：优先复用宿主 `connection.requestRejection`（Host/Origin 围栏 + 浏览器签名 cookie），服务缺失时回落 loopback 围栏。此前 `curl POST /rules` 可无鉴权写入 `danger-full-access` 规则并整类放行；现在无凭据请求 401 |
+| 规则写入收紧 | `validateRuleEdit` | `danger-full-access` 只接受确定性约束：`commandPattern`+`cwdPrefix`、入参绝对路径 + `argsContains:true`、或 `signature`；自由文本 `contains` 一律拒绝（错误提示指向按钮） |
+| 失败可诊断 | `withRetry` / `judgeWithFlash` / `FAILED` 审计 | 记录 `failKind`（timeout/exception）、重试次数与耗时；审计行追加 `attempts/kind/took ms/args 长度`，用于判断 Flash 超时率 |
+| 记住写入确定性规则 | `/remember`、`matchRule` | `bash` 用命令+工作目录生成 `commandPattern`/`cwdPrefix`；`edit`/`write` 用入参绝对路径生成 `contains`+`argsContains`；都拿不到时报错，不再写 0 命中规则。`matchRule` 对 `argsContains` 规则要求工具匹配 + 入参含该路径 |
+| 读取优化 | `readAllEvents`、`audit`、`client.js` | `events.jsonl` 由全量重读改为按 inode+size 增量尾部读（含半行 carry）；`audit.log` 超 10MB 轮转保留 3 份；客户端事件轮询合并并发请求，提示条降到 3s 且隐藏页暂停 |
+
+smoke 新增：无 Host / 非 loopback Host / 跨站 / 外域 Origin 四类拒绝断言；`danger-full-access` 规则缺 tool、自由文本、非布尔 `argsContains` 被拒，命令+目录与绝对路径被接受。

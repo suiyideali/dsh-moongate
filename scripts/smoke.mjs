@@ -91,6 +91,8 @@ const callApi = async (path, method, body) => {
   const req = new EventEmitter()
   req.method = method
   req.url = path
+  // 插件路由走同源准入围栏：模拟浏览器的 Host / Sec-Fetch-Site
+  req.headers = { host: '127.0.0.1:1234', 'sec-fetch-site': 'same-origin' }
   if (body !== undefined) {
     req.on('data', () => {})
     process.nextTick(() => {
@@ -106,6 +108,24 @@ const callApi = async (path, method, body) => {
   await handler(req, res)
   return { status, text, json: text ? JSON.parse(text) : null }
 }
+
+// 准入围栏：没有浏览器 Host/Origin 事实的请求必须被拒（DNS rebinding / 本地脚本）
+const probeFence = async (headers) => {
+  const handler = routes.get('/api/auto-approve/rules')
+  const req = new EventEmitter()
+  req.method = 'GET'
+  req.url = '/api/auto-approve/rules'
+  req.headers = headers
+  process.nextTick(() => req.emit('end'))
+  let status = 0
+  const res = { writeHead: (code) => { status = code }, end: () => {} }
+  await handler(req, res)
+  return status
+}
+assert.equal(await probeFence({}), 403, 'no Host header is refused')
+assert.equal(await probeFence({ host: 'evil.example' }), 403, 'non-loopback Host is refused')
+assert.equal(await probeFence({ host: '127.0.0.1:1234', 'sec-fetch-site': 'cross-site' }), 403, 'cross-site request is refused')
+assert.equal(await probeFence({ host: '127.0.0.1:1234', origin: 'http://evil.example' }), 403, 'foreign Origin is refused')
 
 // 一键配置权限预设必须写入当前 profile（desktop），而不是硬编码的 profiles/web。
 const setupBefore = await callApi('/api/auto-approve/setup', 'GET')
@@ -127,6 +147,14 @@ assert.equal(initialRules.status, 200, 'rules endpoint during onboarding test')
 assert.equal(initialRules.json.config.shadow, true, 'shadow fixture honored')
 assert.equal(initialRules.json.config.selfLearn, undefined, 'self-learning config removed')
 assert.equal(initialRules.json.graduation, undefined, 'graduation view removed')
+// 规则写入校验：danger-full-access 必须是确定性约束，自由文本 contains 不能再整类放行
+const addRule = (value) => callApi('/api/auto-approve/rules', 'POST', { op: 'add', kind: 'allowRules', value })
+assert.equal((await addRule({ mode: 'danger-full-access' })).status, 400, 'danger rule without tool is refused')
+assert.equal((await addRule({ tool: 'bash', mode: 'danger-full-access', contains: 'rm' })).status, 400, 'free-text danger rule is refused')
+assert.equal((await addRule({ tool: 'read', argsContains: 'abc' })).status, 400, 'non-boolean argsContains is refused')
+assert.equal((await addRule({ tool: 'bash', mode: 'danger-full-access', commandPattern: 'echo hi', cwdPrefix: '/tmp/x' })).status, 200, 'command+cwd danger rule accepted')
+assert.equal((await addRule({ tool: 'edit', mode: 'danger-full-access', contains: '/tmp/a/b/c.txt', argsContains: true })).status, 200, 'absolute-path danger rule accepted')
+
 const onboard = await callApi('/api/auto-approve/rules', 'POST', { op: 'set', kind: 'onboarded', value: true })
 assert.equal(onboard.status, 200, 'onboarding dismissal accepted')
 assert.equal((await callApi('/api/auto-approve/rules', 'GET')).json.config.onboarded, true, 'onboarding dismissal persists')

@@ -418,14 +418,24 @@ window.__ModuleLoader__.load({
       return { sessionId }
     }
 
+    // 事件请求合流：提示条（3s）与审查面板（5s）同轮次会打同一个接口，
+    // 相同 sessionId+since 的并发请求复用同一个 Promise，避免重复往返。
+    const evInflight = new Map()
     function fetchEvents(sessionId, since) {
+      const key = (sessionId || '') + ':' + (since || 0)
+      const hit = evInflight.get(key)
+      if (hit) return hit
       const q = '/api/auto-approve/events?sessionId=' + encodeURIComponent(sessionId || '') + (since ? '&since=' + since : '')
-      return fetch(q, { headers: { 'cache-control': 'no-cache' } }).then(function (r) {
+      const promise = fetch(q, { headers: { 'cache-control': 'no-cache' } }).then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status)
         return r.json()
       }).then(function (data) {
         return (data && Array.isArray(data.events)) ? data.events : []
       })
+      const done = function () { setTimeout(function () { if (evInflight.get(key) === promise) evInflight.delete(key) }, 800) }
+      promise.then(done, function () { evInflight.delete(key) })
+      evInflight.set(key, promise)
+      return promise
     }
 
     // ================= ✅ 自动放行提示条（conversation.input.dock，order=30） =================
@@ -448,6 +458,7 @@ window.__ModuleLoader__.load({
         const startPolling = function () {
           if (!alive) return
           timer = setInterval(function () {
+            if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
             fetchEvents(sessionId, sinceRef.current).then(function (evs) {
               if (!alive) return
               if (evs.length === 0) return
@@ -467,7 +478,7 @@ window.__ModuleLoader__.load({
                 hideTimerRef.current = setTimeout(function () { setNotice(null) }, hold)
               }
             }).catch(function () {})
-          }, 2000)
+          }, 3000)
         }
 
         // 打开会话：先静默拉一次全量，仅把游标推进到最新，不弹任何历史提示；完成后再开始轮询
