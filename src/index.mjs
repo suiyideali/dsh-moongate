@@ -31,7 +31,7 @@
  *   $DSH_HOME/auto-approve/events.jsonl    审批事件（记录页）
  *   $DSH_HOME/auto-approve/snapshots/      自动放行前的文件快照（可撤销）
  */
-import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync, realpathSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, appendFileSync, mkdirSync, readdirSync, statSync, rmSync, realpathSync, renameSync, openSync, readSync, closeSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, basename, dirname, isAbsolute, sep } from 'node:path'
 
@@ -41,6 +41,146 @@ const DATA_DIR = join(DSH_HOME, 'auto-approve')
 const ALLOWLIST_PATH = join(DATA_DIR, 'allowlist.json')
 const AUDIT_PATH = join(DATA_DIR, 'audit.log')
 const EVENTS_PATH = join(DATA_DIR, 'events.jsonl')
+
+// ---- 请求准入：插件路由不经过宿主 /api 传输，必须自行校验来源与浏览器会话 ----
+// 复用宿主 connection 服务的判定（含 --trusted-host 与浏览器会话校验）；
+// 服务缺失/调用失败时回落到与宿主一致的 loopback-only 围栏，绝不“缺服务就放行”。
+const LOOPBACK_IPV4 = /^127(?:\.\d{1,3}){3}$/
+function parseAuthority(value) {
+  if (typeof value !== 'string' || value === '') return undefined
+  try { return new URL('http://' + value) } catch { return undefined }
+}
+function isLoopbackAuthority(authority) {
+  const name = authority.hostname
+  if (name === 'localhost' || name === '[::1]') return true
+  return LOOPBACK_IPV4.test(name) && name.split('.').every((part) => Number(part) <= 255)
+}
+let warnedConnectionFence = false
+function connectionAdmission(api, req) {
+  try {
+    const connection = api && typeof api.get === 'function' ? api.get('connection') : undefined
+    if (!connection || typeof connection.requestRejection !== 'function') return { applied: false }
+    return { applied: true, rejection: connection.requestRejection(req) }
+  } catch (error) {
+    if (!warnedConnectionFence) {
+      warnedConnectionFence = true
+      console.warn(`[${NAME}] connection.requestRejection 不可用，回落本地准入围栏`, error)
+    }
+    return { applied: false }
+  }
+}
+function requestAdmission(api, req) {
+  const headers = (req && req.headers) || {}
+  const deployment = connectionAdmission(api, req)
+  if (deployment.applied) return deployment.rejection
+  const hostUrl = parseAuthority(headers.host)
+  if (hostUrl === undefined || !isLoopbackAuthority(hostUrl)) return 403
+  if (headers['sec-fetch-site'] === 'cross-site') return 403
+  const origin = headers.origin
+  if (origin !== undefined) {
+    let originUrl
+    try { originUrl = new URL(origin) } catch { return 403 }
+    if (originUrl.host !== hostUrl.host) return 403
+  }
+  return undefined
+}
+// 所有插件路由统一经此注册：先过准入，再交给业务 handler。
+function guardRoute(api, registration) {
+  const handler = registration && registration.handler
+  return api.webServer.register(Object.assign({}, registration, {
+    handler: async (req, res) => {
+      const rejection = requestAdmission(api, req)
+      if (rejection !== undefined) {
+        try {
+          res.writeHead(rejection, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+          res.end(JSON.stringify({ ok: false, error: '未授权的请求来源' }))
+        } catch { /* 连接已断开 */ }
+        return
+      }
+      return handler(req, res)
+    },
+  }))
+}
+
+// ---- events.jsonl 增量读取：只读尾部新增字节，避免每次请求全量解析数 MB ----
+// 事件 id 单调递增且文件只追加，因此缓存已解析事件、按 inode+size 判断是否要补读即可。
+let eventsCache = { ino: -1, size: -1, events: [], carry: '' }
+const EVENTS_CACHE_MAX = 20000
+function readAllEvents() {
+  let st
+  try { st = statSync(EVENTS_PATH) } catch {
+    eventsCache = { ino: -1, size: -1, events: [], carry: '' }
+    return eventsCache.events
+  }
+  if (st.size === eventsCache.size && st.ino === eventsCache.ino) return eventsCache.events
+  // 轮转/截断/被替换：整个重读
+  if (st.ino !== eventsCache.ino || st.size < eventsCache.size) {
+    eventsCache = { ino: st.ino, size: 0, events: [], carry: '' }
+  }
+  const start = eventsCache.size
+  let chunk = ''
+  try {
+    const fd = openSync(EVENTS_PATH, 'r')
+    try {
+      const len = st.size - start
+      if (len > 0) {
+        const buf = Buffer.allocUnsafe(len)
+        let read = 0
+        while (read < len) {
+          const n = readSync(fd, buf, read, len - read, start + read)
+          if (n <= 0) break
+          read += n
+        }
+        chunk = buf.subarray(0, read).toString('utf8')
+      }
+    } finally { closeSync(fd) }
+  } catch { return eventsCache.events }
+  const lines = (eventsCache.carry + chunk).split('\n')
+  const carry = lines.pop() // 末尾不完整行留到下次
+  const parsed = []
+  for (const line of lines) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try { parsed.push(JSON.parse(trimmed)) } catch { /* 跳过坏行 */ }
+  }
+  let merged = eventsCache.events.concat(parsed)
+  if (merged.length > EVENTS_CACHE_MAX) merged = merged.slice(-EVENTS_CACHE_MAX)
+  eventsCache = { ino: st.ino, size: st.size, events: merged, carry }
+  return merged
+}
+
+// 从工具入参里提取绝对路径（remember 的 edit/write 规则指纹）
+function extractArgsPath(argsText) {
+  const text = String(argsText || '')
+  if (!text) return ''
+  const matches = text.match(/(?:~|\/)[A-Za-z0-9._\-\/]{6,}/g) || []
+  const picked = matches
+    .map((m) => m.replace(/[.]+$/, ''))
+    .filter((m) => m.length >= 8)
+    .sort((a, b) => b.length - a.length)[0]
+  return picked || ''
+}
+function isRemembered(ev) {
+  const rules = config.allowRules || []
+  for (const r of rules) {
+    if (!r || r.disabled === true) continue
+    if (r.tool && r.tool !== ev.tool) continue
+    if ((r.mode || '') !== (ev.mode || '')) continue
+    if (r.commandPattern) {
+      if (String(r.commandPattern) === String(ev.commandPattern || '')) return true
+      continue
+    }
+    if (r.argsContains && r.contains) {
+      if (String(ev.args || '').toLowerCase().includes(String(r.contains).toLowerCase())) return true
+      continue
+    }
+    if (r.contains) {
+      const fp = rememberFingerprint(ev.justification || ev.reason || '')
+      if (fp && String(r.contains) === fp) return true
+    }
+  }
+  return false
+}
 const SNAPSHOTS_DIR = join(DATA_DIR, 'snapshots')
 // 插件运行在哪个 profile，就写到哪个 profile 的补丁层。Desktop 的 profile 是
 // `desktop`，但旧代码硬编码成 `web`，导致“一键配置权限预设”写错文件、下拉框
@@ -682,9 +822,23 @@ function saveJson(path, data) {
   }
 }
 
+const AUDIT_MAX_BYTES = 10 * 1024 * 1024
+const AUDIT_KEEP = 3
+function rotateAuditIfNeeded() {
+  try {
+    if (statSync(AUDIT_PATH).size < AUDIT_MAX_BYTES) return
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+    renameSync(AUDIT_PATH, `${AUDIT_PATH}.${stamp}`)
+    const old = readdirSync(DATA_DIR).filter((f) => f.startsWith('audit.log.')).sort()
+    for (const f of old.slice(0, Math.max(0, old.length - AUDIT_KEEP))) {
+      try { rmSync(join(DATA_DIR, f), { force: true }) } catch { /* 忽略 */ }
+    }
+  } catch { /* 文件不存在或不可写：不阻塞审计 */ }
+}
 function audit(line) {
   try {
     ensureDataDir()
+    rotateAuditIfNeeded()
     appendFileSync(AUDIT_PATH, `[${new Date().toISOString()}] ${line}\n`, 'utf8')
   } catch { /* 审计失败不影响主流程 */ }
 }
@@ -743,10 +897,7 @@ function reloadConfig() {
 function findApprovalEvent(eventId, body) {
   let fallback = null
   try {
-    for (const line of readFileSync(EVENTS_PATH, 'utf8').split('\n')) {
-      if (!line.trim()) continue
-      let ev
-      try { ev = JSON.parse(line) } catch { continue }
+    for (const ev of readAllEvents()) {
       if (Number(ev.id) !== eventId) continue
       if (!fallback) fallback = ev
       if (body && typeof body.justification === 'string') {
@@ -1151,6 +1302,7 @@ function opSignature(toolName, mode, justification) {
 function matchRule(rules, toolName, mode, category, justification, commandCtx, opts) {
   const list = rules || []
   const j = String(justification || '').toLowerCase()
+  const argsText = String((opts && opts.argsText) || '').toLowerCase()
   for (const rule of list) {
     if (rule.disabled === true) continue
     if (rule.tool && rule.tool !== toolName) continue
@@ -1164,7 +1316,13 @@ function matchRule(rules, toolName, mode, category, justification, commandCtx, o
       if (!commandCtx || !isPathWithin(commandCtx.cwd, rule.cwdPrefix)) continue
     }
     if (rule.signature && rule.signature !== opSignature(toolName, mode, justification)) continue
-    if (rule.contains && !j.includes(String(rule.contains).toLowerCase())) continue
+    if (rule.contains) {
+      const needle = String(rule.contains).toLowerCase()
+      const inJustification = j.includes(needle)
+      // 记住的 edit/write 规则用入参路径做指纹：入参里出现该绝对路径即算命中
+      const inArgs = rule.argsContains === true && needle.length >= 8 && argsText.includes(needle)
+      if (!inJustification && !inArgs) continue
+    }
     return rule
   }
   return null
@@ -1242,6 +1400,7 @@ function validateRuleEdit(rule, kind, previous) {
   for (const field of ['tool', 'mode', 'category', 'contains', 'description', 'commandPattern', 'cwdPrefix']) {
     if (rule[field] !== undefined && typeof rule[field] !== 'string') return field + ' 必须是字符串'
   }
+  if (rule.argsContains !== undefined && typeof rule.argsContains !== 'boolean') return 'argsContains 必须是布尔值'
   const hasAny = rule.tool || rule.mode || rule.category || rule.contains || rule.signature || rule.commandPattern
   if (!hasAny) return '规则至少需要 tool/mode/category/contains/commandPattern 之一'
   if (rule.tool && !/^[A-Za-z0-9_.-]{1,80}$/.test(rule.tool)) return 'tool 名称不合法'
@@ -1254,8 +1413,13 @@ function validateRuleEdit(rule, kind, previous) {
     if (!rule.cwdPrefix) return 'commandPattern 规则必须带 cwdPrefix 限定目录'
     if (!/^[\/~]/.test(rule.cwdPrefix) || String(rule.cwdPrefix).length > 500) return 'cwdPrefix 必须是以 / 或 ~ 开头的绝对路径'
   }
-  if (kind === 'allowRules' && rule.mode === 'danger-full-access' && !rule.tool && !rule.contains && !rule.signature && !rule.commandPattern) {
-    return 'danger-full-access 规则必须限定 tool/contains/signature/commandPattern，不能无条件放行'
+  if (kind === 'allowRules' && rule.mode === 'danger-full-access') {
+    // danger-full-access 自动放行只接受“确定性约束”：命令意图+目录、用户签名、或入参绝对路径指纹。
+    // 自由文本 contains（例如一句“修复 PR 18”）不算约束——它能匹配整类命令，等于变相无条件放行。
+    if (!rule.tool) return 'danger-full-access 规则必须限定 tool'
+    const pathFingerprint = rule.argsContains === true && /^[\/~]/.test(String(rule.contains || '')) && String(rule.contains || '').length >= 8
+    const deterministic = Boolean(rule.signature) || (Boolean(rule.commandPattern) && Boolean(rule.cwdPrefix)) || pathFingerprint
+    if (!deterministic) return 'danger-full-access 规则必须带确定性约束（commandPattern+cwdPrefix / signature / 绝对路径 argsContains），不允许只靠自由文本 contains'
   }
   if (previous && previous.signature && rule.signature !== previous.signature) return '签名规则不能在行内修改签名'
   return null
@@ -1376,7 +1540,7 @@ export default {
     let offEventsRoute = null
     try {
       if (ctx.webServer && typeof ctx.webServer.register === 'function') {
-        offEventsRoute = ctx.webServer.register({
+        offEventsRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/events',
           handler: async (req, res) => {
@@ -1387,18 +1551,11 @@ export default {
             const events = []
             reloadConfig()
             try {
-              const text = readFileSync(EVENTS_PATH, 'utf8')
-              for (const line of text.split('\n')) {
-                if (!line.trim()) continue
-                try {
-                  const ev = JSON.parse(line)
-                  if (!Number.isInteger(ev.id) || ev.id <= since) continue
-                  if (sessionId && ev.sessionId !== sessionId) continue
-                  // 该事件是否已有「记住」规则（按工具+模式+操作指纹精确匹配），供界面按钮还原状态
-                  const fp = rememberFingerprint(ev.justification || ev.reason || '')
-                  const remembered = Boolean(fp) && (config.allowRules || []).some((r) => r && !r.category && r.tool === ev.tool && (r.mode || '') === (ev.mode || '') && String(r.contains || '') === fp)
-                  events.push(Object.assign({}, ev, { remembered }))
-                } catch { /* 跳过坏行 */ }
+              for (const ev of readAllEvents()) {
+                if (!Number.isInteger(ev.id) || ev.id <= since) continue
+                if (sessionId && ev.sessionId !== sessionId) continue
+                // 该事件是否已有「记住」规则，供界面按钮还原状态
+                events.push(Object.assign({}, ev, { remembered: isRemembered(ev) }))
               }
             } catch { /* events 文件不存在：返回空 */ }
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
@@ -1417,19 +1574,13 @@ export default {
     let offProjectStatsRoute = null
     try {
       if (ctx.webServer && typeof ctx.webServer.register === 'function') {
-        offProjectStatsRoute = ctx.webServer.register({
+        offProjectStatsRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/project-stats',
           handler: async (req, res) => {
             if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405); res.end(); return }
-            const events = []
-            try {
-              const text = readFileSync(EVENTS_PATH, 'utf8')
-              for (const line of text.split('\n')) {
-                if (!line.trim()) continue
-                try { events.push(JSON.parse(line)) } catch { /* 跳过坏行 */ }
-              }
-            } catch { /* 文件不存在：返回空 */ }
+            let events = []
+            try { events = readAllEvents() } catch { /* 文件不存在：返回空 */ }
             const stats = aggregateProjectStats(events)
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
             res.end(JSON.stringify(Object.assign({ ok: true }, stats)))
@@ -1450,7 +1601,7 @@ export default {
     let offCountersResetRoute = null
     try {
       if (ctx.webServer && typeof ctx.webServer.register === 'function') {
-        offRulesRoute = ctx.webServer.register({
+        offRulesRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/rules',
           handler: async (req, res) => {
@@ -1475,7 +1626,7 @@ export default {
             }
           },
         })
-        offSetupRoute = ctx.webServer.register({
+        offSetupRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/setup',
           handler: async (req, res) => {
@@ -1496,7 +1647,7 @@ export default {
             }
           },
         })
-        offRememberRoute = ctx.webServer.register({
+        offRememberRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/remember',
           handler: async (req, res) => {
@@ -1516,15 +1667,39 @@ export default {
               const mode = String(event.mode || '')
               const justification = String(event.justification || event.reason || '')
               if (!tool || !mode) return send(400, { ok: false, error: '该事件不是沙箱越界请求，无法记住' })
-              const fingerprint = rememberFingerprint(justification)
-              if (!fingerprint) return send(400, { ok: false, error: '该操作的描述太短，无法提取可记住的指纹' })
-              const rule = { tool, mode, contains: fingerprint, description: '用户记住：' + new Date().toISOString().slice(0, 10), source: 'remember', createdAt: Date.now(), hitCount: 0, evidenceEventId: eventId }
-              const exists = (config.allowRules || []).some((r) => !r.category && r.tool === rule.tool && (r.mode || '') === rule.mode && String(r.contains || '') === rule.contains)
+              // 记住的规则必须能被下一次同类操作精确命中：
+              //   bash  → 命令意图 + 工作目录（命令结构确定，可复用）
+              //   其他  → 工具 + 入参里的绝对路径（同文件/同目录再次操作才触发）
+              // 两者都拿不到时拒绝，而不是退化成自由文本 contains（那种规则实际 0 命中且过宽）。
+              const description = '用户记住：' + new Date().toISOString().slice(0, 10)
+              const base = { tool, mode, description, source: 'remember', createdAt: Date.now(), hitCount: 0, evidenceEventId: eventId }
+              let rule = null
+              if (tool === 'bash') {
+                const pattern = String(event.commandPattern || '')
+                const cwd = String(event.cwd || '')
+                if (pattern && cwd) rule = Object.assign({}, base, { commandPattern: pattern, cwdPrefix: cwd })
+              } else {
+                const path = extractArgsPath(event.args)
+                if (path) rule = Object.assign({}, base, { contains: path, argsContains: true })
+              }
+              if (!rule) {
+                const fingerprint = rememberFingerprint(justification)
+                if (!fingerprint) return send(400, { ok: false, error: '该操作缺少可定位的命令意图或路径，无法生成能稳定命中的规则' })
+                rule = Object.assign({}, base, { contains: fingerprint })
+              }
+              if (rule.mode === 'danger-full-access' && !rule.commandPattern && rule.argsContains !== true && !rule.signature) {
+                return send(400, { ok: false, error: 'danger-full-access 操作必须能生成确定性规则（命令意图或绝对路径）才能记住' })
+              }
+              const sameRule = (r) => !r.category && r.tool === rule.tool && (r.mode || '') === rule.mode &&
+                String(r.contains || '') === String(rule.contains || '') &&
+                String(r.commandPattern || '') === String(rule.commandPattern || '') &&
+                String(r.cwdPrefix || '') === String(rule.cwdPrefix || '')
+              const exists = (config.allowRules || []).some(sameRule)
               if (!exists) {
                 config.allowRules = config.allowRules || []
                 config.allowRules.push(rule)
                 saveJson(ALLOWLIST_PATH, config)
-                audit(`REMEMBER event=${eventId} tool=${tool} mode=${mode} contains=${fingerprint}`)
+                audit(`REMEMBER event=${eventId} tool=${tool} mode=${mode} ${rule.commandPattern ? 'cmd=' + rule.commandPattern + ' cwd=' + rule.cwdPrefix : 'path=' + rule.contains}`)
               }
               return send(200, { ok: true, rule, already: exists })
             } catch (e) {
@@ -1532,7 +1707,7 @@ export default {
             }
           },
         })
-        offForgetRoute = ctx.webServer.register({
+        offForgetRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/forget',
           handler: async (req, res) => {
@@ -1563,7 +1738,7 @@ export default {
             }
           },
         })
-        offCountersRoute = ctx.webServer.register({
+        offCountersRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/counters',
           handler: async (req, res) => {
@@ -1576,7 +1751,7 @@ export default {
             } catch (e) { return send(400, { ok: false, error: String((e && e.message) || e) }) }
           },
         })
-        offCountersResetRoute = ctx.webServer.register({
+        offCountersResetRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/counters-reset',
           handler: async (req, res) => {
@@ -1643,7 +1818,7 @@ export default {
           res.end(JSON.stringify(obj))
         }
 
-        offDiffRoute = ctx.webServer.register({
+        offDiffRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/diff',
           handler: async (req, res) => {
@@ -1679,7 +1854,7 @@ export default {
           },
         })
 
-        offRevertRoute = ctx.webServer.register({
+        offRevertRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/revert',
           handler: async (req, res) => {
@@ -1735,7 +1910,7 @@ export default {
           },
         })
 
-        offSnapStatsRoute = ctx.webServer.register({
+        offSnapStatsRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/snapshots-stats',
           handler: async (req, res) => {
@@ -1763,7 +1938,7 @@ export default {
           },
         })
 
-        offSnapClearRoute = ctx.webServer.register({
+        offSnapClearRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/snapshots-clear',
           handler: async (req, res) => {
@@ -1906,7 +2081,12 @@ export default {
      */
     const withRetry = async (runFn, label) => {
       const timeoutMs = config.judgeTimeoutMs || 20000
+      const startedAt = Date.now()
+      let attempts = 0
+      let lastError = ''
+      const failure = (kind) => ({ failed: true, failKind: kind, attempts, elapsedMs: Date.now() - startedAt, lastError })
       const runOnce = async () => {
+        attempts += 1
         const controller = new AbortController()
         const timer = ctx.timeout(timeoutMs).then(() => {
           controller.abort(`dsh-approval-gate: ${label} 超时`)
@@ -1929,23 +2109,32 @@ export default {
         if (!first.timedOut) return first
         console.warn(`[${NAME}] ${label} 超时(${timeoutMs}ms)，重试 1 次`)
       } catch (error) {
+        lastError = String((error && error.message) || error)
         console.error(`[${NAME}] ${label} 异常，重试 1 次`, error)
       }
       try {
         const second = await runOnce()
         if (!second.timedOut) return second
+        console.warn(`[${NAME}] ${label} 两次超时(${timeoutMs}ms×2)`)
+        return failure('timeout')
       } catch (error) {
+        lastError = String((error && error.message) || error)
         console.error(`[${NAME}] ${label} 重试仍异常`, error)
-        return { failed: true }
+        return failure('exception')
       }
-      console.warn(`[${NAME}] ${label} 两次超时(${timeoutMs}ms×2)`)
-      return { failed: true }
     }
 
     /** flash 风险判定（带超时重试）：失败 → { verdict:'risky', category:'neutral', failed:true }（fail-safe） */
     const judgeWithFlash = async (toolName, mode, justification, toolArgs) => {
       const result = await withRetry((signal) => judgeOnce(toolName, mode, justification, signal, toolArgs), 'flash 判断')
-      if (result.failed) return { verdict: 'risky', category: 'neutral', timedOut: true, failed: true }
+      if (result.failed) {
+        return {
+          verdict: 'risky', category: 'neutral', timedOut: true, failed: true,
+          failKind: result.failKind || 'unknown',
+          attempts: result.attempts || 0,
+          elapsedMs: result.elapsedMs || 0,
+        }
+      }
       return result
     }
 
@@ -2010,7 +2199,7 @@ export default {
 
         // 显式“永久人工”规则优先于只读快速路径（Deny 永远不能被便捷路径绕过）。
         // 这里忽略 category 做一次前置匹配，确保带 category 的显式 deny 规则也能拦截便捷路径。
-        if (matchRule(config.denyRules, toolName, mode, null, justification, commandCtx, { ignoreCategory: true })) {
+        if (matchRule(config.denyRules, toolName, mode, null, justification, commandCtx, { ignoreCategory: true, argsText: judgeArgs })) {
           audit(`DENYRULE ${toolName} mode=${mode || 'none'} → 人工`)
           return forwardToHuman(sessionId, toolName, mode, reason, justification, '', 'deny-rule')
         }
@@ -2054,7 +2243,7 @@ export default {
         }
 
         // 2. 白名单层：命中规则 → 直接放行（确定性，不过 flash）
-        const matchedRule = matchRule(config.allowRules, toolName, mode, null, justification, commandCtx)
+        const matchedRule = matchRule(config.allowRules, toolName, mode, null, justification, commandCtx, { argsText: judgeArgs })
         if (matchedRule) {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'rule')
           touchRuleHit(matchedRule)
@@ -2064,7 +2253,7 @@ export default {
         }
 
         // 3. flash 判定
-        const { verdict, category, timedOut, failed } = await judgeWithFlash(toolName, mode, justification, judgeArgs)
+        const { verdict, category, timedOut, failed, failKind, attempts: judgeAttempts, elapsedMs: judgeElapsedMs } = await judgeWithFlash(toolName, mode, justification, judgeArgs)
 
         if (verdict === 'safe') {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, '', 'flash-safe')
@@ -2077,7 +2266,7 @@ export default {
 
         // 4a. flash 完全失败（超时×2/异常×2）→ 转人工（fail-safe：无法判断绝不自动放行）
         if (failed) {
-          audit(`FAILED  ${toolName} mode=${mode || 'none'} → 人工 | ${reason.slice(0, 120)}`)
+          audit(`FAILED  ${toolName} mode=${mode || 'none'} attempts=${judgeAttempts || 0} kind=${failKind || 'unknown'} took=${judgeElapsedMs || 0}ms args=${judgeArgs.length}B → 人工 | ${reason.slice(0, 120)}`)
           return forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'flash-failed')
         }
 
@@ -2095,7 +2284,7 @@ export default {
         }
 
         // 4d. denyRules 命中（此前用户裁决拒绝过的 key）→ 直接转人工（拒绝优先于沉淀）
-        if (matchRule(config.denyRules, toolName, mode, cat, justification, commandCtx, { ignoreCategory: true })) {
+        if (matchRule(config.denyRules, toolName, mode, cat, justification, commandCtx, { ignoreCategory: true, argsText: judgeArgs })) {
           audit(`DENYRULE ${toolName} mode=${mode || 'none'} category=${cat} → 人工 | ${reason.slice(0, 120)}`)
           return forwardToHuman(sessionId, toolName, mode, reason, justification, cat, 'deny-rule')
         }
@@ -2108,7 +2297,7 @@ export default {
         }
 
         // 4e. 历史沉淀规则（0.8 及更早版本生成的带 category 规则）→ 直接放行
-        const learnedRule = matchRule(config.allowRules, toolName, mode, cat, justification, commandCtx)
+        const learnedRule = matchRule(config.allowRules, toolName, mode, cat, justification, commandCtx, { argsText: judgeArgs })
         if (learnedRule) {
           if (shadowMode) return shadowForward(sessionId, toolName, mode, reason, justification, cat, 'learned')
           touchRuleHit(learnedRule)
