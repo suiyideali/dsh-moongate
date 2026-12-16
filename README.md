@@ -48,7 +48,7 @@ DSH 默认在越界时把每个操作都弹给你确认。`dsh-moongate` 取中�
 
 > **首选安装方式：在 DSH 应用内安装。** 不需要命令行；Desktop 用户直接从方式一开始。
 >
-> 首次使用无需配置：安装并启用 `auto-approve` 预设后，严格只读命令会直接放行；写工作区、网络/推送等仍会询问。
+> 0.9.4 起**安装即用**：`auto-approve` 权限预设随插件 bundle 自带，重启 DSH 后在会话权限下拉选择「自动审批（Flash）」即可；不需要再手改 profile 的 `cordis.patch.yml`。
 
 ### 方式一：在 DSH 应用内安装（推荐，Desktop 用这个）
 
@@ -61,7 +61,8 @@ DSH 默认在越界时把每个操作都弹给你确认。`dsh-moongate` 取中�
    ```
 
 4. 点 **安装**；看到安装结果后点 **立即启用**，再按提示重载/刷新。
-5. 打开 **审批 → 设置 → 初始化权限预设**，点 **一键配置权限预设**，然后重启 DSH；也可以按下面的手动方式编辑 profile 的 `cordis.patch.yml`。
+5. **重启 DSH**（Desktop 退出后重开），在会话的权限下拉里选择 **「自动审批（Flash）」**。
+   预设随 bundle 自带，无需其它配置。如果下拉里没有这一项（或设置页「初始化权限预设」卡片提示未生效），按下面「配置权限预设」的兜底步骤一键写入即可。
 
 > 对话框也接受 npm 包名、压缩包和本地绝对路径；这里用 Git 地址，所以不需要先发布 npm。Desktop 的 `desktop` profile 由应用托管，插件管理界面就是 Desktop 的正确安装入口。
 
@@ -99,9 +100,16 @@ cd ~/.dsh/profiles/<profile> && pnpm install
 
 > 补丁方式保留上游包名与内部 id，适合已经安装上游的人；不要和 fork 包 `dsh-moongate` 同时安装。数据目录同为 `~/.dsh/auto-approve`。
 
-## 配置权限预设（所有安装方式都需要）
+## 配置权限预设（0.9.4 起通常已随插件自带）
 
-权限预设表在组合时冻结。安装后可以先在 **审批 → 设置 → 初始化权限预设** 点 **一键配置权限预设**（写入当前运行的 profile，重启 DSH 后生效）；如果一键写入失败，再手动加一条到 profile 的 `cordis.patch.yml`：
+0.9.4 起，插件的 `cordis.patch.yml` 按 id 覆盖 `dsh-base` 的 `permission` 行，把 `auto-approve` 预设随 bundle 带进 profile。因为 `dsh-moongate` 在 `dsh.profile.bundles` 里排在 `@deepseek-ai/dsh-base` 之后（当前官方 bundle 里没有排在它后面再改 `permission` 行的），组合时在 `dsh-base` 的 `permission` 行之后写入生效（DSH 的补丁语义是整段替换 `config`，不做深合并）。**安装并重启 DSH 后，会话权限下拉就会出现「自动审批（Flash）」。**
+
+只有下面两种情况才需要手动兜底：
+
+- 你的 profile 自己的 `cordis.patch.yml` 里也写了 `- id: permission`（profile 层在 bundle 层之后应用，会整段覆盖 bundle 自带的预设表，且里面没有 `auto-approve`）；
+- DSH 版本变更导致 `dsh-base` 的这一行改了 id / 包名，bundle 补丁没对上（DSH 日志会有 patch warning）。
+
+此时打开 **审批 → 设置 → 初始化权限预设**，卡片会自动展开并提示未生效，点 **一键配置权限预设**（写入当前运行的 profile，重启 DSH 后生效）；已生效时卡片显示「当前已生效 ✓」，「重新检查」不会重复写 profile。也可以手动把下面这段加进 profile 的 `cordis.patch.yml`：
 
 ```yaml
 - id: permission
@@ -124,7 +132,13 @@ cd ~/.dsh/profiles/<profile> && pnpm install
         description: Flash 判定 + 人工兜底：安全操作自动放行，危险操作转人工。
 ```
 
-重启或重载后，会话权限下拉会出现「自动审批（Flash）」。
+重启后，会话权限下拉出现「自动审批（Flash）」。写入/重载后需要重启 DSH（Desktop 退出后重开）才会重新组合权限预设表。
+
+### 同一 profile 出现重复实例（插件市场热挂载）
+
+从插件市场安装/切到 dsh-moongate 时，运行时的插件组合里可能同时出现两条 `dsh-moongate`（例如 `include:dsh-moongate` 与 `include:dsh-market:mkt-dsh-moongate` 的热挂载临时行）。0.9.4 起有单实例守卫：最先加载的实例是 owner，负责审批判定与面板接口；其余实例自动退让（只在日志里留一条 warning），不会抢答同一次审批，也不会因重复注册同一路径的路由而报错。owner 退出后，下一个实例自动接管审批判定（面板路由在实例加载时注册，不随接管补注册；接管者只管审批判定）。
+
+> 0.9.4 的 bundle 补丁带 `permission` 行覆盖（不是纯 insert），DSH 插件市场无法把它当热挂载即时重放：从市场安装/启用 0.9.4 会转为「重启 DSH 后生效」，这是预期行为，不是安装失败。
 
 ## 快速开始
 

@@ -166,6 +166,20 @@ assert.equal(setupBefore.status, 200, 'setup endpoint registered')
 assert.equal(setupBefore.json.configured, false, 'preset initially absent')
 assert.equal(setupBefore.json.patchPath, join(testProfileDir, 'cordis.patch.yml'), 'setup targets the profile from argv')
 assert.equal(setupBefore.json.profile, 'desktop', 'setup reports the detected profile')
+// 运行时预设表（permissionPresets.names）：bundle 自带 auto-approve 时直接算已生效，
+// 不能因为 profile 文本里没有就误报未配置，也不能在 POST /setup 时往 profile 写重复条目。
+ctx.permissionPresets.names = ['read-only', 'workspace-write', 'danger-full-access', 'auto-approve']
+const setupRuntime = await callApi('/api/auto-approve/setup', 'GET')
+assert.equal(setupRuntime.json.configured, true, 'bundle-provided preset counts as configured')
+assert.equal(setupRuntime.json.inRuntime, true, 'inRuntime reflects permissionPresets.names')
+assert.equal(setupRuntime.json.inProfile, false, 'inProfile still reflects the profile text')
+assert.equal(setupRuntime.json.needsRestart, false, 'preset already live in runtime needs no restart')
+const setupNoop = await callApi('/api/auto-approve/setup', 'POST')
+assert.equal(setupNoop.json.status, 'already', 'POST /setup is a no-op when the runtime preset table already has auto-approve')
+assert.ok(!readFileSync(join(testProfileDir, 'cordis.patch.yml'), 'utf8').includes('auto-approve:'), 'no duplicate preset is written to the profile')
+assert.equal((await callApi('/api/auto-approve/rules', 'GET')).json.setup.configured, true, 'rules snapshot carries runtime-aware setup state')
+delete ctx.permissionPresets.names
+assert.equal((await callApi('/api/auto-approve/setup', 'GET')).json.configured, false, 'without runtime names the profile text is the fallback')
 const setupPost = await callApi('/api/auto-approve/setup', 'POST')
 assert.equal(setupPost.status, 200, 'setup POST works')
 assert.equal(setupPost.json.status, 'added-preset', 'setup inserts preset')
@@ -174,6 +188,15 @@ assert.ok(readFileSync(join(testProfileDir, 'cordis.patch.yml'), 'utf8').include
 assert.ok(!existsSync(join(process.env.DSH_HOME, 'profiles', 'web', 'cordis.patch.yml')), 'setup does not write profiles/web')
 const setupAgain = await callApi('/api/auto-approve/setup', 'POST')
 assert.equal(setupAgain.json.status, 'already', 'setup is idempotent')
+// 已写入 profile 但运行时还没加载（刚点完一键初始化）→ needsRestart，提示用户重启 DSH
+ctx.permissionPresets.names = ['read-only']
+const setupPending = await callApi('/api/auto-approve/setup', 'GET')
+assert.equal(setupPending.json.inProfile, true, 'preset present in the profile text')
+assert.equal(setupPending.json.inRuntime, false, 'preset not yet loaded by the running host')
+assert.equal(setupPending.json.needsRestart, true, 'UI can tell the user a restart is pending')
+assert.equal(setupPending.json.configured, false, 'not usable until restart')
+delete ctx.permissionPresets.names
+assert.equal((await callApi('/api/auto-approve/setup', 'GET')).json.configured, true, 'text fallback reports configured once names is unavailable')
 
 const initialRules = await callApi('/api/auto-approve/rules', 'GET')
 assert.equal(initialRules.status, 200, 'rules endpoint during onboarding test')
@@ -910,5 +933,51 @@ appendFileSync(eventsPath, filler.repeat(Math.ceil((21 * 1024 * 1024) / filler.l
 nextCalls = 0
 await approval(requestFor('rotate-test'), nextAllowed)
 assert.ok(readdirSync(dataDir).some((n) => /^events\.jsonl\./.test(n)), 'oversized events.jsonl is rotated')
+
+// J. 同一 profile 的重复实例（bundle 入口 + 插件市场热挂载）：第二个实例退让，
+//    不抢答 approval/request、不重复注册 web 路由（否则第二个 register 会抛 duplicate route）。
+const handlers2 = new Map()
+const routes2 = new Map()
+let flash2Calls = 0
+const ctx2 = {
+  llm: {
+    stream: async function* () {
+      flash2Calls++
+      yield { type: 'text-delta', text: 'SAFE' }
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    }
+  },
+  permissionPresets: { current: () => 'auto-approve', names: ['workspace-write', 'auto-approve'] },
+  get: (name) => (name === 'connection' ? connectionMock : null),
+  on: (name, fn) => { handlers2.set(name, fn); return () => {} },
+  effect: (fn) => { const dispose = fn(); return () => { if (typeof dispose === 'function') dispose() } },
+  timeout: () => new Promise(() => {}),
+  webServer: { register: (spec) => { routes2.set(spec.path, spec.handler); return () => {} } },
+}
+plugin.apply(ctx2)
+assert.equal(routes2.size, 0, 'duplicate instance registers no routes')
+assert.equal(typeof handlers2.get('approval/request'), 'function', 'duplicate instance still subscribes to approval/request')
+let next2Calls = 0
+const dupOut = await handlers2.get('approval/request')(requestFor('dup-instance-test'), async () => { next2Calls++; return 'allowed-once' })
+assert.equal(dupOut, 'allowed-once', 'duplicate instance delegates to next')
+assert.equal(next2Calls, 1, 'duplicate instance calls next exactly once')
+assert.equal(flash2Calls, 0, 'duplicate instance never calls the judge')
+// 原实例仍是 owner：路由与审批判定不受影响
+assert.equal(typeof routes.get('/api/auto-approve/rules'), 'function', 'primary instance keeps its routes')
+flashReply = 'SAFE'
+nextCalls = 0
+const primaryAfterDup = await approval(requestFor('primary-after-dup'), nextAllowed)
+assert.equal(primaryAfterDup, 'allowed-once', 'primary still handles approvals after a duplicate instance joined')
+assert.equal(nextCalls, 0, 'primary still judges and answers itself instead of delegating')
+
+// K. bundle 补丁自带权限预设：cordis.patch.yml 必须包含 permission 覆盖行与 auto-approve 预设
+const bundlePatch = readFileSync(new URL('../cordis.patch.yml', import.meta.url), 'utf8')
+assert.ok(/^- id: permission$/m.test(bundlePatch), 'bundle patch overrides the permission row by id')
+assert.ok(bundlePatch.includes("name: '@deepseek-ai/dsh-permission-presets'"), 'bundle patch targets the permission-presets plugin entry')
+for (const key of ['read-only:', 'workspace-write:', 'danger-full-access:', 'auto-approve:']) {
+  assert.ok(bundlePatch.includes('      ' + key), `bundle patch defines preset ${key}`)
+}
+assert.ok(bundlePatch.includes('name: 自动审批（Flash）'), 'bundle patch names the auto-approve preset')
+assert.ok(/^- insert:\n    - id: dsh-moongate\n      name: 'dsh-moongate'$/m.test(bundlePatch.trim()), 'bundle patch still inserts the plugin row')
 
 console.log('smoke: ok')

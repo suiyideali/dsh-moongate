@@ -34,7 +34,7 @@ Destructive, credential, remote/production, system and bulk operations are **nev
 
 > **Recommended: install inside the DSH app.** Desktop users should use method one.
 >
-> No configuration is needed on first run: once the `auto-approve` preset is enabled, strictly read-only commands pass immediately; writes and network/push operations still ask.
+> Since 0.9.4 it works out of the box: the `auto-approve` preset ships with the plugin bundle. Restart DSH, pick **自动审批（Flash）** in the session permission dropdown, and you are done — no manual `cordis.patch.yml` edit is needed.
 
 ### Method 1: inside the DSH app (Desktop)
 
@@ -47,7 +47,8 @@ Destructive, credential, remote/production, system and bulk operations are **nev
    ```
 
 4. Install, then **Enable now**, then reload/refresh as prompted.
-5. Open **Approvals → Settings → Initialize preset**, click **Configure preset**, and restart DSH. Or add the preset manually to the profile's `cordis.patch.yml` (see below).
+5. **Restart DSH** (quit and reopen on Desktop) and pick **自动审批（Flash）** in the session permission dropdown.
+   The preset ships with the bundle. If the entry is missing (or the Settings → Initialize preset card says it is not active), use the one-click fallback below.
 
 ### Method 2: CLI (CLI-managed profiles only)
 
@@ -68,9 +69,16 @@ dsh plugin --profile <profile> add github:suiyideali/dsh-moongate
 
 The full diff lives in `patches/`. Apply it to `dsh-approval-gate@0.5.0` in a CLI-managed profile; keep the upstream package name and do not install the fork alongside it.
 
-## Permission preset
+## Permission preset (ships with the plugin since 0.9.4)
 
-Preset tables are frozen at composition time. Install the plugin, then either use **Approvals → Settings → Initialize preset → Configure preset** (writes the running profile, requires a DSH restart), or add this to the profile's `cordis.patch.yml`:
+Since 0.9.4 the plugin's `cordis.patch.yml` overrides the `permission` row from `dsh-base` by id, carrying the `auto-approve` preset in the bundle. Because `dsh-moongate` is listed after `@deepseek-ai/dsh-base` in `dsh.profile.bundles`, its patch is applied after the base `permission` row (no stock bundle after it redefines `permission`; DSH patches replace the whole `config` object, there is no deep merge). **After installing and restarting DSH, the session permission dropdown contains "自动审批（Flash）".**
+
+You only need a fallback when:
+
+- your profile's own `cordis.patch.yml` also defines `- id: permission` (the profile layer is applied after the bundles and replaces the whole preset table; if it lacks `auto-approve`, the bundle preset is shadowed);
+- a DSH upgrade renamed the base row/package so the bundle patch no longer matches (DSH logs a patch warning).
+
+In that case open **Approvals → Settings → Initialize preset**: the card expands automatically, click **Configure preset** (writes the running profile, DSH restart required). When the preset is live it shows "active ✓" and "Re-check" will not write a duplicate. You can also add this block to the profile's `cordis.patch.yml` manually:
 
 ```yaml
 - id: permission
@@ -89,15 +97,21 @@ Preset tables are frozen at composition time. Install the plugin, then either us
       auto-approve:
         sandbox: workspace-write
         approval: ask
-        name: Auto-approve (Flash)
+        name: 自动审批（Flash）
         description: Flash judgement with human fallback; dangerous operations always ask.
 ```
 
-After a restart, the **Auto-approve (Flash)** preset appears in the session permission dropdown.
+After a restart (quit and reopen DSH Desktop), **自动审批（Flash）** appears in the session permission dropdown.
+
+### Duplicate instances (market hot-mount)
+
+Installing/switching through the plugin market can leave two `dsh-moongate` entries in the running plugin tree (e.g. `include:dsh-moongate` plus a temporary `include:dsh-market:mkt-dsh-moongate` hot-mount row). Since 0.9.4 a single-instance guard makes the first loaded instance the owner (it handles approvals and panel routes); later instances stand down with a warning log — they never answer the same approval twice and never throw duplicate-route errors. If the owner is unloaded, the next instance takes over approval handling (panel routes are registered when an instance loads and are not re-registered on takeover, so a takeover owner handles approvals only).
+
+> Because the 0.9.4 bundle patch carries a `permission` row override (not pure inserts), the plugin market cannot replay it as a hot-mount: installing/enabling 0.9.4 from the market defers to "restart DSH to apply" — that is expected, not an install failure.
 
 ## Quick start
 
-1. Pick **Auto-approve (Flash)** in the session permission dropdown — it only affects that session.
+1. Pick **自动审批（Flash）** in the session permission dropdown — it only affects that session.
 2. Work normally: read-only commands, in-project writes, trusted roots and allow rules pass; Flash SAFE passes; everything uncertain or dangerous asks you.
 3. To tighten or loosen:
    - **Remember this operation** on an approval row writes an allow rule; **Forget** removes it;
