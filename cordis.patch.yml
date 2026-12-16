@@ -1,7 +1,30 @@
-# dsh-moongate bundle patch: inserts the auto-approval plugin row.
-# NOTE: the 'auto-approve' permission preset itself must be added manually
-# to the profile's cordis.patch.yml (see README) — dynamic plugins cannot
-# extend the frozen presets table.
+# dsh-moongate bundle patch
+#
+# 1) 权限预设：dsh-moongate 的 bundle 在 dsh-base 之后组合，这里按 id 整行覆盖 dsh-base 的
+#    permission 行，把 auto-approve 预设随插件一起带进 profile。安装并重启 DSH 后，
+#    会话权限下拉即出现「自动审批（Flash）」，不再需要手改 profile 的 cordis.patch.yml。
+#    注意：DSH 对 config 是整段替换（last write wins，不做深合并）；如果用户 profile 的
+#    cordis.patch.yml 自己写了 permission 行，profile 层会覆盖本行。若那份预设里没有
+#    auto-approve，到「审批 → 设置 → 初始化权限预设」点一键写入即可。
+# 2) 插件本体：插入 dsh-moongate 行。
+- id: permission
+  name: '@deepseek-ai/dsh-permission-presets'
+  config:
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+      auto-approve:
+        sandbox: workspace-write
+        approval: ask
+        name: 自动审批（Flash）
+        description: Flash 判定 + 人工兜底：安全操作自动放行，危险操作转人工。
 - insert:
     - id: dsh-moongate
       name: 'dsh-moongate'

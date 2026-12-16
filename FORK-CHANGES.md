@@ -152,3 +152,17 @@ v0.9.2 之后复核发现：宿主升级到 DSH 0.3 后 `connection.requestRejec
 | 版本与兼容 | `package.json` `engines.dsh` | 声明支持的 DSH 版本范围 |
 
 smoke 新增：0.3 `admit` 放行/401/403/空对象 503、0.2 `requestRejection` 兼容、无准入 API 回落 loopback；配置损坏隔离 + 降级 + 恢复；`/forget` 精确删除；`judgeModel` 设置/移除；DENY 看真实参数；trustRoots 结构化目标；快照敏感跳过 + 0600；`/revert` 不生成裸规则；事件轮转。
+
+## 6. v0.9.4：安装即用（bundle 自带权限预设）与重复实例退让（2026-12-16）
+
+Windows Desktop 0.3.0-rc.2 排查发现：插件装上了、但 profile 没写 `auto-approve` 权限预设，会话权限下拉里根本没有「自动审批（Flash）」，插件里 `preset !== PRESET_NAME → next()` 使整条判定链路等于没启用（审批页还是空数据）。同时插件市场热挂载会让运行时出现两条 `dsh-moongate`，两边都监听 `approval/request` 抢答。v0.9.4 修正如下：
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| 预设随 bundle 自带 | `cordis.patch.yml` | 在 bundle 补丁顶部按 id 覆盖 `dsh-base` 的 `permission` 行，config 给出与 dsh-base 相同的 3 个预设 + `auto-approve`（sandbox workspace-write / approval ask / 名称「自动审批（Flash）」）。`dsh-moongate` 在 `dsh.profile.bundles` 中排在 `@deepseek-ai/dsh-base` 之后，last write wins；安装并重启 DSH 即出现在会话权限下拉，无需再手改 profile。DSH 对 config 是整段替换不做深合并，dsh-base 的 permission 行只有 `presets` 一个键，替换后预设表完整 |
+| 以运行时预设表为准 | `getSetupState` / `getRulesSnapshot` / `/setup` | 新增 `inRuntime`（`permissionPresets.names` 是否含 auto-approve，null=宿主未暴露）、`inProfile`（文本）、`needsRestart`（已写 profile 但运行时未加载）；`configured` 优先运行时。bundle 自带时不再误报「未配置」，`POST /setup` 在运行时已含该预设时直接返回 `already`，不再往 profile 写重复条目；`permissionPresets.names` 缺失时回落原文本判断（兼容旧宿主/测试桩） |
+| 初始化卡片引导 | `client.js` | 未生效时自动展开「初始化权限预设」卡片；文案改为「预设通常随 bundle 自带，重启后在会话权限下拉选『自动审批（Flash）』」，区分未生效 / 已写入待重启两种状态；重启提示从「dsh web」改为「DSH（Desktop 退出重开）」，并提示重启后到下拉里选择预设 |
+| 重复实例退让 | `instanceRegistry` / `isPrimary` / `canServeHttp` / approval handler | 以 `globalThis[Symbol.for('dsh-moongate.active-instances')]` 按 profile 目录登记实例；第一个加载的是 owner，后续实例不注册任何 web 路由（避免 duplicate route 报错）、不抢答 `approval/request`（直接 `next()`），只留一条 warning；owner 的 `ctx.effect` 清理时出队，下一个实例自动接管审批判定 |
+| 文档 | `README.md` / `README.en.md` / `docs/releases/v0.9.4.md` | 安装步骤改为「重启 DSH → 下拉选『自动审批（Flash）』」；说明 bundle 预设的生效原理与两类需要兜底的情况（profile 自带 `permission` 行覆盖、DSH 改行名）；补充重复实例守卫说明 |
+
+smoke 新增：运行时 `names` 含 auto-approve 时 `configured=true` 且 `POST /setup` 返回 `already` 不写 profile；`inProfile=true`+`inRuntime=false` 时 `needsRestart=true`；删除 `names` 后回落文本判断；第二个实例 `apply` 不注册路由、审批请求只 `next()` 一次且不调用判定；bundle `cordis.patch.yml` 含 permission 覆盖行、4 个预设与 dsh-moongate 插入行。

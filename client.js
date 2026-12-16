@@ -1493,6 +1493,13 @@ window.__ModuleLoader__.load({
           .catch(function (e) { setError('加载规则失败：' + String((e && e.message) || e)) })
       }
       React.useEffect(function () { load() }, [])
+      // 预设没生效时自动展开初始化卡片，别让用户以为插件坏了。
+      // 0.9.4 起 bundle 自带 auto-approve，通常不会走到这里；只有被 profile 自己的 permission 条目覆盖时才需要。
+      React.useEffect(function () {
+        if (snapshot && snapshot.setup && snapshot.setup.configured === false) {
+          setCollapsedCards(function (prev) { return prev.setup ? Object.assign({}, prev, { setup: false }) : prev })
+        }
+      }, [snapshot])
 
       const showFeedback = function (msg, ok) {
         setFeedback({ msg: String(msg), ok: ok !== false })
@@ -1545,8 +1552,8 @@ window.__ModuleLoader__.load({
           .then(function (r) { return r.json() })
           .then(function (res) {
             if (res && res.ok) {
-              if (res.status === 'already') showFeedback('权限预设已配置，无需操作')
-              else showFeedback('已写入 cordis.patch.yml，请重启 DSH 生效（status=' + res.status + '）')
+              if (res.status === 'already') showFeedback(res.configured ? '权限预设已生效，无需操作' : '权限预设已写入当前 profile，重启 DSH 后生效')
+              else showFeedback('已写入 cordis.patch.yml，重启 DSH 后在会话权限下拉选择「自动审批（Flash）」即可（status=' + res.status + '）')
             } else {
               showFeedback((res && res.error) || '初始化失败', false)
             }
@@ -1683,16 +1690,20 @@ window.__ModuleLoader__.load({
           React.createElement('div', { className: 'ag-set-card-head', role: 'button', tabIndex: 0, 'aria-expanded': !collapsedCards.setup },
             React.createElement('div', { className: 'ag-set-card-title' }, '初始化权限预设'),
             React.createElement('p', { className: 'ag-set-card-sub' },
-              '安装后需在 profile 的 cordis.patch.yml 添加 auto-approve 权限预设（预设表在配置构造时冻结，无法自动扩展）。' +
-              (setup.configured ? '当前已配置 ✓' : '当前未检测到，可一键写入当前 profile' + (setup.profile ? '（' + setup.profile + '）' : '') + '。'))),
+              'auto-approve 预设通常随插件 bundle 自带，重启 DSH 后在会话权限下拉选择「自动审批（Flash）」即可。' +
+              (setup.configured
+                ? '当前已生效 ✓'
+                : (setup.needsRestart
+                  ? '已写入当前 profile' + (setup.profile ? '（' + setup.profile + '）' : '') + '，重启 DSH 后生效。'
+                  : '当前运行环境的预设表里还没有它（可能被 profile 自己的 permission 条目覆盖），可一键写入当前 profile' + (setup.profile ? '（' + setup.profile + '）' : '') + '，重启 DSH 后生效。')))),
           React.createElement('div', { className: 'ag-set-row' },
             React.createElement('button', {
               type: 'button',
               className: 'ag-set-btn' + (setup.configured ? '' : ' ag-set-btn-primary'),
               disabled: busy,
               onClick: setupNow,
-            }, setup.configured ? '重新检查' : '一键配置权限预设'),
-            !setup.configured ? React.createElement('span', { className: 'ag-set-note' }, '写入后需重启 dsh web 生效') : null,
+            }, (setup.configured || setup.needsRestart) ? '重新检查' : '一键配置权限预设'),
+            !setup.configured ? React.createElement('span', { className: 'ag-set-note' }, setup.needsRestart ? '已写入，重启 DSH 后生效' : '写入后需重启 DSH 生效；重启后请到会话权限下拉选择「自动审批（Flash）」') : null,
           ),
         ),
 

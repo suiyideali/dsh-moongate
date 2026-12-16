@@ -593,8 +593,10 @@ function readBody(req, limit = 1024 * 1024) {
   })
 }
 
-/** 配置快照（供设置页展示；区分预置默认值与当前值） */
-function getRulesSnapshot() {
+/** 配置快照（供设置页展示；区分预置默认值与当前值）
+ *  effectivePresetNames: 当前运行中权限预设表的预设名（permissionPresets.names）；
+ *  null/undefined 表示宿主没有暴露该信息，此时回落读 profile 文件判断。 */
+function getRulesSnapshot(effectivePresetNames) {
   reloadConfig()
   return {
     warnings: scanOverbroadRules(),
@@ -620,7 +622,7 @@ function getRulesSnapshot() {
       allowRules: DEFAULT_ALLOW_RULES,
       hardCategories: DEFAULT_HARD_CATEGORIES
     },
-    setup: getSetupState()
+    setup: getSetupState(effectivePresetNames)
   }
 }
 
@@ -651,13 +653,37 @@ function writeTextAtomic(path, content) {
   }
 }
 
-/** 检查权限预设是否已配置（供设置页初始化卡片） */
-function getSetupState() {
+/** 检查权限预设是否已生效（供设置页初始化卡片）。
+ *  0.9.4 起 bundle 自带 auto-approve 预设（见 cordis.patch.yml），所以“profile 文件里有没有”
+ *  不再等于“当前运行环境能不能选到”：优先看 permissionPresets.names（运行时的预设表）。
+ *  - inRuntime: 运行时预设表是否已有 auto-approve（null = 宿主未暴露 names）
+ *  - inProfile: profile 的 cordis.patch.yml 文本里是否写了 auto-approve
+ *  - configured: 用户此刻能否用到该预设（运行时优先；拿不到 names 时回落文本）
+ *  - needsRestart: 文本已写入但运行时还没加载（刚点完一键初始化，待重启）
+ */
+function getSetupState(effectivePresetNames) {
+  const inRuntime = Array.isArray(effectivePresetNames) ? effectivePresetNames.includes('auto-approve') : null
   try {
     const text = readFileSync(PROFILE_PATCH_PATH, 'utf8')
-    return { configured: presetConfigured(text), patchPath: PROFILE_PATCH_PATH, profile: PROFILE_NAME }
+    const inProfile = presetConfigured(text)
+    return {
+      configured: inRuntime === null ? inProfile : inRuntime,
+      inProfile,
+      inRuntime,
+      needsRestart: inRuntime === false && inProfile === true,
+      patchPath: PROFILE_PATCH_PATH,
+      profile: PROFILE_NAME
+    }
   } catch (e) {
-    return { configured: false, patchPath: PROFILE_PATCH_PATH, profile: PROFILE_NAME, error: String((e && e.message) || e) }
+    return {
+      configured: inRuntime === true,
+      inProfile: false,
+      inRuntime,
+      needsRestart: false,
+      patchPath: PROFILE_PATCH_PATH,
+      profile: PROFILE_NAME,
+      error: String((e && e.message) || e)
+    }
   }
 }
 
@@ -1769,6 +1795,23 @@ function extractOperationFingerprint(text) {
   return candidates[0].slice(0, 60)
 }
 
+// ---- 单实例守卫：同一个 profile 下可能同时存在 bundle 入口与插件市场热挂载的副本 ----
+// 市场热挂载会让运行时的插件组合里出现两条 dsh-moongate（例如 `include:dsh-moongate`
+// 与 `include:dsh-market:mkt-dsh-moongate`）。两条都会 apply：都会监听 approval/request
+// 抢答同一次审批，也都会注册同一批 web 路由（第二个注册会抛 duplicate route）。
+// 约定：第一个加载的实例（bundle 入口通常在 profile 组合里先于市场热挂载层）是 owner；
+// 其余实例只登记、不注册路由、不参与审批判定，等 owner 退出后第一个实例自动接管判定。
+const INSTANCE_REGISTRY_KEY = Symbol.for('dsh-moongate.active-instances')
+function instanceRegistry() {
+  const g = globalThis
+  let reg = g[INSTANCE_REGISTRY_KEY]
+  if (!(reg instanceof Map)) {
+    reg = new Map()
+    g[INSTANCE_REGISTRY_KEY] = reg
+  }
+  return reg
+}
+
 export default {
   name: NAME,
   inject: ['llm', 'approval', 'permissionPresets', 'agentDefaultModel', 'timer', 'webServer'],
@@ -1777,6 +1820,33 @@ export default {
     const permissionPresets = ctx.permissionPresets
     const agentDefaultModel = ctx.get('agentDefaultModel')
     const PRESET_NAME = 'auto-approve'
+
+    // 同一 profile 的实例按加载顺序排在同一条链上，链头是 owner（见上方注释）。
+    const instances = instanceRegistry()
+    const instanceToken = Symbol('dsh-moongate-instance')
+    const ownedTokens = instances.get(PROFILE_DIR)
+    if (ownedTokens) ownedTokens.push(instanceToken)
+    else instances.set(PROFILE_DIR, [instanceToken])
+    const isPrimary = () => {
+      const list = instances.get(PROFILE_DIR)
+      return !list || list.length === 0 || list[0] === instanceToken
+    }
+    const canServeHttp = isPrimary() && Boolean(ctx.webServer && typeof ctx.webServer.register === 'function')
+    // 运行时权限预设表（含 bundle 层自带的 auto-approve）。宿主未暴露 names 时返回 null，
+    // 由 getSetupState 回落到 profile 文本判断（兼容旧宿主/测试桩）。
+    const runtimePresetNames = () => {
+      try {
+        const names = permissionPresets && permissionPresets.names
+        return Array.isArray(names) ? names.slice() : null
+      } catch { return null }
+    }
+    const runtimeHasPreset = () => {
+      const names = runtimePresetNames()
+      return Array.isArray(names) ? names.includes(PRESET_NAME) : null
+    }
+    if (!isPrimary()) {
+      console.warn(`[${NAME}] 同一 profile 已有活动实例（${PROFILE_DIR}），本实例退让：不注册路由、不参与审批判定（常见于插件市场热挂载与 bundle 同时加载）`)
+    }
 
     // ---- 真实工具调用缓存：approval 请求带 callId，用它取实际参数（而不是模型自述） ----
     const callCache = new Map() // sessionId -> Map<callId, { name, arguments, ts }>
@@ -1816,7 +1886,7 @@ export default {
     // ---- 自动放行事件 API（client 审查界面轮询；按会话过滤 + since 增量） ----
     let offEventsRoute = null
     try {
-      if (ctx.webServer && typeof ctx.webServer.register === 'function') {
+      if (canServeHttp) {
         offEventsRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/events',
@@ -1840,7 +1910,7 @@ export default {
           },
         })
         console.log(`[${NAME}] 事件 API 已注册：/api/auto-approve/events`)
-      } else {
+      } else if (isPrimary()) {
         console.warn(`[${NAME}] webServer 不可用，审查事件 API 未注册`)
       }
     } catch (error) {
@@ -1850,7 +1920,7 @@ export default {
     // ---- 按项目/目录聚合（全部会话；只读 events.jsonl，不改数据） ----
     let offProjectStatsRoute = null
     try {
-      if (ctx.webServer && typeof ctx.webServer.register === 'function') {
+      if (canServeHttp) {
         offProjectStatsRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/project-stats',
@@ -1877,7 +1947,7 @@ export default {
     let offCountersRoute = null
     let offCountersResetRoute = null
     try {
-      if (ctx.webServer && typeof ctx.webServer.register === 'function') {
+      if (canServeHttp) {
         offRulesRoute = guardRoute(ctx, {
           kind: 'exact',
           path: '/api/auto-approve/rules',
@@ -1888,7 +1958,7 @@ export default {
             }
             try {
               if (req.method === 'GET' || req.method === 'HEAD') {
-                return send(200, getRulesSnapshot())
+                return send(200, getRulesSnapshot(runtimePresetNames()))
               }
               if (req.method === 'POST') {
                 const body = await readBody(req)
@@ -1913,9 +1983,14 @@ export default {
             }
             try {
               if (req.method === 'GET' || req.method === 'HEAD') {
-                return send(200, getSetupState())
+                return send(200, getSetupState(runtimePresetNames()))
               }
               if (req.method === 'POST') {
+                // 运行时预设表里已经有 auto-approve（bundle 自带或已由 profile 加载）：
+                // 不要再往 profile 写重复条目，直接告诉前端已生效。
+                if (runtimeHasPreset() === true) {
+                  return send(200, { ok: true, status: 'already', needRestart: false, configured: true })
+                }
                 return send(200, ensureAutoApprovePreset())
               }
               return send(405, { ok: false, error: 'method not allowed' })
@@ -2065,7 +2140,7 @@ export default {
           },
         })
         console.log(`[${NAME}] 规则/初始化 API 已注册：/api/auto-approve/rules, /setup, /remember, /forget, /counters`)
-      } else {
+      } else if (isPrimary()) {
         console.warn(`[${NAME}] webServer 不可用，规则/初始化 API 未注册`)
       }
     } catch (error) {
@@ -2109,7 +2184,7 @@ export default {
     }
 
     try {
-      if (ctx.webServer && typeof ctx.webServer.register === 'function') {
+      if (canServeHttp) {
         const send = (res, code, obj) => {
           res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-cache' })
           res.end(JSON.stringify(obj))
@@ -2258,13 +2333,21 @@ export default {
         })
 
         console.log(`[${NAME}] diff/撤销/快照 API 已注册`)
-      } else {
+      } else if (isPrimary()) {
         console.warn(`[${NAME}] webServer 不可用，diff/快照 API 未注册`)
       }
     } catch (error) {
       console.error(`[${NAME}] 注册 diff/快照 API 失败`, error)
     }
     ctx.effect(() => () => {
+      try {
+        const list = instances.get(PROFILE_DIR)
+        if (list) {
+          const idx = list.indexOf(instanceToken)
+          if (idx >= 0) list.splice(idx, 1)
+          if (list.length === 0) instances.delete(PROFILE_DIR)
+        }
+      } catch { /* 清理失败不影响退出 */ }
       if (offEventsRoute) { try { offEventsRoute() } catch (e) {} }
       if (offProjectStatsRoute) { try { offProjectStatsRoute() } catch (e) {} }
       if (offRulesRoute) { try { offRulesRoute() } catch (e) {} }
@@ -2436,6 +2519,8 @@ export default {
     }
 
     ctx.on('approval/request', async (req, next) => {
+      // 同一 profile 已有 owner 实例在判定：本实例不抢答，直接交给下游（或 owner）
+      if (!isPrimary()) return next()
       // 一旦 await next() 返回，本处理器就“已答复”；此后任何异常都不能再调用一次 next()，
       // 否则同一审批会被下游答复两次（0.9.2 的重复答复隐患）。
       let settledOutcome

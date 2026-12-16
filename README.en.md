@@ -34,7 +34,7 @@ Destructive, credential, remote/production, system and bulk operations are **nev
 
 > **Recommended: install inside the DSH app.** Desktop users should use method one.
 >
-> No configuration is needed on first run: once the `auto-approve` preset is enabled, strictly read-only commands pass immediately; writes and network/push operations still ask.
+> Since 0.9.4 it works out of the box: the `auto-approve` preset ships with the plugin bundle. Restart DSH, pick **Auto-approve (Flash)** in the session permission dropdown, and you are done — no manual `cordis.patch.yml` edit is needed.
 
 ### Method 1: inside the DSH app (Desktop)
 
@@ -47,7 +47,8 @@ Destructive, credential, remote/production, system and bulk operations are **nev
    ```
 
 4. Install, then **Enable now**, then reload/refresh as prompted.
-5. Open **Approvals → Settings → Initialize preset**, click **Configure preset**, and restart DSH. Or add the preset manually to the profile's `cordis.patch.yml` (see below).
+5. **Restart DSH** (quit and reopen on Desktop) and pick **Auto-approve (Flash)** in the session permission dropdown.
+   The preset ships with the bundle. If the entry is missing (or the Settings → Initialize preset card says it is not active), use the one-click fallback below.
 
 ### Method 2: CLI (CLI-managed profiles only)
 
@@ -68,9 +69,16 @@ dsh plugin --profile <profile> add github:suiyideali/dsh-moongate
 
 The full diff lives in `patches/`. Apply it to `dsh-approval-gate@0.5.0` in a CLI-managed profile; keep the upstream package name and do not install the fork alongside it.
 
-## Permission preset
+## Permission preset (ships with the plugin since 0.9.4)
 
-Preset tables are frozen at composition time. Install the plugin, then either use **Approvals → Settings → Initialize preset → Configure preset** (writes the running profile, requires a DSH restart), or add this to the profile's `cordis.patch.yml`:
+Since 0.9.4 the plugin's `cordis.patch.yml` overrides the `permission` row from `dsh-base` by id, carrying the `auto-approve` preset in the bundle. Because `dsh-moongate` is listed after `@deepseek-ai/dsh-base` in `dsh.profile.bundles`, its patch is applied last (DSH patches replace the whole `config` object, there is no deep merge). **After installing and restarting DSH, the session permission dropdown contains "Auto-approve (Flash)".**
+
+You only need a fallback when:
+
+- your profile's own `cordis.patch.yml` also defines `- id: permission` (the profile layer is applied after the bundles and replaces the whole preset table; if it lacks `auto-approve`, the bundle preset is shadowed);
+- a DSH upgrade renamed the base row/package so the bundle patch no longer matches (DSH logs a patch warning).
+
+In that case open **Approvals → Settings → Initialize preset**: the card expands automatically, click **Configure preset** (writes the running profile, DSH restart required). When the preset is live it shows "active ✓" and "Re-check" will not write a duplicate. You can also add this block to the profile's `cordis.patch.yml` manually:
 
 ```yaml
 - id: permission
@@ -93,7 +101,11 @@ Preset tables are frozen at composition time. Install the plugin, then either us
         description: Flash judgement with human fallback; dangerous operations always ask.
 ```
 
-After a restart, the **Auto-approve (Flash)** preset appears in the session permission dropdown.
+After a restart (quit and reopen DSH Desktop), **Auto-approve (Flash)** appears in the session permission dropdown.
+
+### Duplicate instances (market hot-mount)
+
+Installing/switching through the plugin market can leave two `dsh-moongate` entries in the running plugin tree (e.g. `include:dsh-moongate` plus a temporary `include:dsh-market:mkt-dsh-moongate` hot-mount row). Since 0.9.4 a single-instance guard makes the first loaded instance the owner (it handles approvals and panel routes); later instances stand down with a warning log — they never answer the same approval twice and never throw duplicate-route errors. If the owner is unloaded, the next instance takes over approval handling.
 
 ## Quick start
 
