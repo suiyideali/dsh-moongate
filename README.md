@@ -102,7 +102,7 @@ cd ~/.dsh/profiles/<profile> && pnpm install
 
 ## 配置权限预设（0.9.4 起通常已随插件自带）
 
-0.9.4 起，插件的 `cordis.patch.yml` 按 id 覆盖 `dsh-base` 的 `permission` 行，把 `auto-approve` 预设随 bundle 带进 profile。因为 `dsh-moongate` 在 `dsh.profile.bundles` 里排在 `@deepseek-ai/dsh-base` 之后，组合时最后写入生效（DSH 的补丁语义是整段替换 `config`，不做深合并）。**安装并重启 DSH 后，会话权限下拉就会出现「自动审批（Flash）」。**
+0.9.4 起，插件的 `cordis.patch.yml` 按 id 覆盖 `dsh-base` 的 `permission` 行，把 `auto-approve` 预设随 bundle 带进 profile。因为 `dsh-moongate` 在 `dsh.profile.bundles` 里排在 `@deepseek-ai/dsh-base` 之后（当前官方 bundle 里没有排在它后面再改 `permission` 行的），组合时在 `dsh-base` 的 `permission` 行之后写入生效（DSH 的补丁语义是整段替换 `config`，不做深合并）。**安装并重启 DSH 后，会话权限下拉就会出现「自动审批（Flash）」。**
 
 只有下面两种情况才需要手动兜底：
 
@@ -136,7 +136,9 @@ cd ~/.dsh/profiles/<profile> && pnpm install
 
 ### 同一 profile 出现重复实例（插件市场热挂载）
 
-从插件市场安装/切到 dsh-moongate 时，运行时的插件组合里可能同时出现两条 `dsh-moongate`（例如 `include:dsh-moongate` 与 `include:dsh-market:mkt-dsh-moongate` 的热挂载临时行）。0.9.4 起有单实例守卫：最先加载的实例是 owner，负责审批判定与面板接口；其余实例自动退让（只在日志里留一条 warning），不会抢答同一次审批，也不会因重复注册同一路径的路由而报错。owner 退出后，下一个实例自动接管审批判定。
+从插件市场安装/切到 dsh-moongate 时，运行时的插件组合里可能同时出现两条 `dsh-moongate`（例如 `include:dsh-moongate` 与 `include:dsh-market:mkt-dsh-moongate` 的热挂载临时行）。0.9.4 起有单实例守卫：最先加载的实例是 owner，负责审批判定与面板接口；其余实例自动退让（只在日志里留一条 warning），不会抢答同一次审批，也不会因重复注册同一路径的路由而报错。owner 退出后，下一个实例自动接管审批判定（面板路由在实例加载时注册，不随接管补注册；接管者只管审批判定）。
+
+> 0.9.4 的 bundle 补丁带 `permission` 行覆盖（不是纯 insert），DSH 插件市场无法把它当热挂载即时重放：从市场安装/启用 0.9.4 会转为「重启 DSH 后生效」，这是预期行为，不是安装失败。
 
 ## 快速开始
 
