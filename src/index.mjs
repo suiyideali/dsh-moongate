@@ -1837,18 +1837,6 @@ export default {
     const llm = ctx.llm
     const permissionPresets = ctx.permissionPresets
     const agentDefaultModel = ctx.get('agentDefaultModel')
-    // 见 admissionContext 注释：给 connection.admit 准备一个注入了 connection.authentication 的
-    // 子上下文；动态注入只会在 0.3+ 宿主触发（0.2 没有该服务，回调不执行，插件照常启动）。
-    if (typeof ctx.inject === 'function') {
-      try {
-        ctx.inject(['connection', 'connection.authentication'], (admitCtx) => {
-          admissionContext = admitCtx
-          return () => { if (admissionContext === admitCtx) admissionContext = null }
-        })
-      } catch (error) {
-        console.warn(`[${NAME}] 动态注入 connection.authentication 失败，准入将回落宿主鉴权`, error)
-      }
-    }
     const PRESET_NAME = 'auto-approve'
 
     // 同一 profile 的实例按加载顺序排在同一条链上，链头是 owner（见上方注释）。
@@ -1876,6 +1864,19 @@ export default {
     }
     if (!isPrimary()) {
       console.warn(`[${NAME}] 同一 profile 已有活动实例（${PROFILE_DIR}），本实例退让：不注册路由、不参与审批判定（常见于插件市场热挂载与 bundle 同时加载）`)
+    } else if (typeof ctx.inject === 'function') {
+      // 见 admissionContext 注释：给 connection.admit 准备一个注入了 connection.authentication 的
+      // 子上下文；动态注入只会在 0.3+ 宿主触发（0.2 没有该服务，回调不执行，插件照常启动）。
+      // 只有 owner 实例注册：重复实例（市场热挂载）不能写模块级 admissionContext，否则它退场时
+      // 会把 owner 的引用清掉，owner 只能回落到 loopback 围栏（失去宿主准入判定）。
+      try {
+        ctx.inject(['connection', 'connection.authentication'], (admitCtx) => {
+          admissionContext = admitCtx
+          return () => { if (admissionContext === admitCtx) admissionContext = null }
+        })
+      } catch (error) {
+        console.warn(`[${NAME}] 动态注入 connection.authentication 失败，准入将回落宿主鉴权`, error)
+      }
     }
 
     // ---- 真实工具调用缓存：approval 请求带 callId，用它取实际参数（而不是模型自述） ----

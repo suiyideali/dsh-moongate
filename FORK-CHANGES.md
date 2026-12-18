@@ -173,9 +173,9 @@ smoke 新增：运行时 `names` 含 auto-approve 时 `configured=true` 且 `POS
 
 | 改动 | 位置 | 说明 |
 | --- | --- | --- |
-| 动态注入调用上下文 | `apply()` / `admissionContext` | `ctx.inject(['connection', 'connection.authentication'], (admitCtx) => { admissionContext = admitCtx; return () => {...} })`；`connection.admit()` 改为 `admissionContext.get('connection').admit(...)`。dispose 时清空引用；0.2 上回调不触发，不影响启动 |
+| 动态注入调用上下文 | `apply()` / `admissionContext` | `ctx.inject(['connection', 'connection.authentication'], (admitCtx) => { admissionContext = admitCtx; return () => {...} })`；`connection.admit()` 改为 `admissionContext.get('connection').admit(...)`。仅 owner 实例注册注入（重复实例不写模块级引用，避免退场时清掉 owner 的 `admissionContext`）；dispose 时清空引用；0.2 上回调不触发，不影响启动 |
 | 失败回落不 500 | `connectionAdmission` | 注入未就绪/拿不到 `connection` 时返回 `{applied:false}` 走本地 loopback 围栏（0.3 webserver 自身对该路由是 `required` 鉴权）；`rejection`/`peer`/`{}`/抛错 各分支语义不变 |
 | 测试复刻代理语义 | `scripts/smoke.mjs` | `ctx.get('connection')` 返回的直连对象上 `admit()` 会抛 `cannot get property "connection.authentication" without inject`，只有 `ctx.inject` 派生的子上下文拿到真实 mock；新增断言检查 `apply()` 注入了 `connection` + `connection.authentication`。旧实现会让所有 0.3 admit 契约用例变 500 |
 | 文档 | `docs/releases/v0.9.5.md` / `README.md` / `README.en.md` | 根因、修复与升级说明；安全边界补一句 0.9.5 的注入调用说明 |
 
-smoke 新增/变更：`ctx.inject` mock + `injectedAdmissionContext` 断言；原有 0.3 admit（peer/401/403/throw/{}）与 0.2 requestRejection 用例在"直连会抛 without inject"的 mock 下继续通过。
+smoke 新增/变更：`ctx.inject` mock + `injectedAdmissionContext` 断言；重复实例（`ctx2`）带 `inject` 但断言其未被调用（`dupInjectCalls === 0`）；原有 0.3 admit（peer/401/403/throw/{}）与 0.2 requestRejection 用例在"直连会抛 without inject"的 mock 下继续通过。
