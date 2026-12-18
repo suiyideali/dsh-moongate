@@ -1,6 +1,6 @@
 {
   "name": "dsh-moongate",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "description": "DeepSeek Harness 自动审批门控：Flash 判定、确定性规则、信任目录与人工兜底。",
   "type": "module",
   "main": "./src/index.mjs",

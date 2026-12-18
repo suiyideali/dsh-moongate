@@ -184,7 +184,7 @@ All under `~/.dsh/auto-approve/`:
 - **Shadow is side-effect free**: no rules, no counters, no snapshots.
 - **Snapshots are minimal**: session-cwd files only, sensitive paths skipped, 0600 files / 0700 dir, auto-cleaned after 14 days.
 - **A corrupt config never resets silently**: `allowlist.json` is quarantined as `allowlist.json.corrupt-<timestamp>` and auto-approval drops to human-only until a valid config is restored; writes are atomic (temp file + rename).
-- **Panel APIs require host admission**: DSH 0.3+ uses `connection.admit()`, DSH 0.2 uses `connection.requestRejection()`; with neither, a local loopback fence still rejects cross-site requests. Unauthenticated `curl` gets 401/403 and admission errors get 500.
+- **Panel APIs require host admission**: DSH 0.3+ uses `connection.admit()` (since 0.9.5 called from a dynamically injected `connection.authentication` child context — cordis redirects the internal `this.authentication` read to the caller context, and calling it from the plugin context threw `without inject` → every panel request 403), DSH 0.2 uses `connection.requestRejection()`; with neither, a local loopback fence still rejects cross-site requests. Unauthenticated `curl` gets 401/403 and admission errors get 500.
 
 ## Upgrading from 0.8
 
