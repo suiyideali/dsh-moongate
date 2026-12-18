@@ -220,7 +220,7 @@ flowchart TD
 
 ## 安全边界
 
-- **插件接口只服务本页**：所有 `/api/auto-approve/*` 路由经过宿主准入——DSH 0.3+ 用 `connection.admit()`（Host/Origin 围栏 + 浏览器签名 cookie），DSH 0.2 兼容 `connection.requestRejection()`；两者都不可用时回落本地 loopback 围栏（仍拒绝跨站/外域请求）。`curl` 等无凭据请求返回 401/403，准入判定抛错返回 500，绝不裸放行。规则写入因此不能被网页或本地脚本跨站伪造。
+- **插件接口只服务本页**：所有 `/api/auto-approve/*` 路由经过宿主准入——DSH 0.3+ 用 `connection.admit()`（Host/Origin 围栏 + 浏览器签名 cookie；0.9.5 起由 `ctx.inject` 动态注入 `connection.authentication` 的子上下文调用，避免 cordis 代理把 `this.authentication` 读取记到插件上下文上抛 `without inject` → 面板全 403），DSH 0.2 兼容 `connection.requestRejection()`；两者都不可用时回落本地 loopback 围栏（仍拒绝跨站/外域请求）。`curl` 等无凭据请求返回 401/403，准入判定抛错返回 500，绝不裸放行。规则写入因此不能被网页或本地脚本跨站伪造。
 
 - **危险类别永不自动放行**：删除、凭据、远程/生产、系统、批量，无论 Flash 返回什么。
 - **拒绝从严**：提取不到指纹时，拒绝会拦掉同类全部操作。

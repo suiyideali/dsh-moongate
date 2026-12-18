@@ -57,6 +57,13 @@ function isLoopbackAuthority(authority) {
   return LOOPBACK_IPV4.test(name) && name.split('.').every((part) => Number(part) <= 255)
 }
 let warnedConnectionFallback = false
+// DSH 0.3+ 的 connection.admit() 内部会读 this.authentication；cordis 的 traceable 代理把这次读取
+// 记到「调用方上下文」上，要求调用方注入 connection.authentication。用插件主上下文（inject 列表里
+// 没有它）直接调 admit 会抛 `cannot get property "connection.authentication" without inject`，
+// 被下面的 catch 当成 500 → 面板所有请求都变成 403「未授权的请求来源」（0.9.4 的回归）。
+// 所以 apply() 里用 cordis 的动态 inject 拿一个声明了该服务的子上下文来调 admit；0.2 宿主没有
+// connection.authentication 服务，回调不会触发，但也不影响插件启动。
+let admissionContext = null
 function connectionAdmission(api, req) {
   let connection
   try {
@@ -78,9 +85,20 @@ function connectionAdmission(api, req) {
     }
   }
   if (typeof connection.admit === 'function') {
-    // DSH 0.3+ 契约：admit 复用 Host/Origin 校验 + 已注册的凭据校验器（浏览器会话 cookie）
+    // DSH 0.3+ 契约：admit 复用 Host/Origin 校验 + 已注册的凭据校验器（浏览器会话 cookie）。
+    // 必须经动态注入过 connection.authentication 的上下文调用（见 admissionContext 注释）；
+    // 注入还没就绪或拿不到 connection 时回落到宿主 webserver 自身的鉴权 + 本地 loopback 围栏。
+    const caller = admissionContext
+    let admitConnection
     try {
-      const admission = connection.admit({
+      admitConnection = caller && typeof caller.get === 'function' ? caller.get('connection') : undefined
+    } catch (error) {
+      console.warn(`[${NAME}] 读取注入上下文的 connection 服务失败，拒绝该请求`, error)
+      return { applied: true, rejection: 500 }
+    }
+    if (!admitConnection || typeof admitConnection.admit !== 'function') return { applied: false }
+    try {
+      const admission = admitConnection.admit({
         headers: (req && req.headers) || {},
         method: req && req.method,
         url: req && req.url,
@@ -1819,6 +1837,18 @@ export default {
     const llm = ctx.llm
     const permissionPresets = ctx.permissionPresets
     const agentDefaultModel = ctx.get('agentDefaultModel')
+    // 见 admissionContext 注释：给 connection.admit 准备一个注入了 connection.authentication 的
+    // 子上下文；动态注入只会在 0.3+ 宿主触发（0.2 没有该服务，回调不执行，插件照常启动）。
+    if (typeof ctx.inject === 'function') {
+      try {
+        ctx.inject(['connection', 'connection.authentication'], (admitCtx) => {
+          admissionContext = admitCtx
+          return () => { if (admissionContext === admitCtx) admissionContext = null }
+        })
+      } catch (error) {
+        console.warn(`[${NAME}] 动态注入 connection.authentication 失败，准入将回落宿主鉴权`, error)
+      }
+    }
     const PRESET_NAME = 'auto-approve'
 
     // 同一 profile 的实例按加载顺序排在同一条链上，链头是 owner（见上方注释）。

@@ -68,6 +68,10 @@ const routes = new Map()
 let connectionMock = {
   admit: () => ({ peer: { kind: 'browser' } }),
 }
+// 复刻 DSH 0.3 cordis traceable 代理的行为：插件主上下文没有注入 connection.authentication 时，
+// 直接拿到的 connection.admit() 会抛 `cannot get property "connection.authentication" without inject`；
+// 只有经 ctx.inject([...]) 得到的子上下文才能拿到可用的 connection.admit（0.9.5 修的就是这个）。
+let injectedAdmissionContext = null
 const ctx = {
   llm: {
     stream: async function* (req) {
@@ -78,7 +82,25 @@ const ctx = {
     }
   },
   permissionPresets: { current: () => 'auto-approve' },
-  get: (name) => (name === 'connection' ? connectionMock : null),
+  get: (name) => {
+    if (name !== 'connection' || !connectionMock) return null
+    const direct = Object.create(connectionMock)
+    if (typeof connectionMock.admit === 'function') {
+      direct.admit = () => { throw new Error('cannot get property "connection.authentication" without inject') }
+    }
+    return direct
+  },
+  inject: (deps, callback) => {
+    const injected = {
+      get: (name) => (name === 'connection' && connectionMock ? connectionMock : null),
+    }
+    const dispose = typeof callback === 'function' ? callback(injected) : undefined
+    injectedAdmissionContext = { deps: Array.from(deps || []), ctx: injected }
+    return () => {
+      if (typeof dispose === 'function') dispose()
+      if (injectedAdmissionContext && injectedAdmissionContext.ctx === injected) injectedAdmissionContext = null
+    }
+  },
   on: (name, fn) => { handlers.set(name, fn); return () => {} },
   effect: (fn) => { const dispose = fn(); return () => { if (typeof dispose === 'function') dispose() } },
   timeout: () => new Promise(() => {}),
@@ -87,6 +109,8 @@ const ctx = {
 plugin.apply(ctx)
 const approval = handlers.get('approval/request')
 assert.equal(typeof approval, 'function', 'approval handler registered')
+// 0.3 回归：admit 必须由注入了 connection.authentication 的子上下文调用，否则 cordis 抛 without inject → 500
+assert.ok(injectedAdmissionContext && injectedAdmissionContext.deps.includes('connection') && injectedAdmissionContext.deps.includes('connection.authentication'), 'apply() 动态注入 connection.authentication 供 admit() 使用')
 
 // 调规则 API：用最小 req/res 模拟 WebServer，验证行内编辑走真实 HTTP 路径。
 const callApi = async (path, method, body) => {

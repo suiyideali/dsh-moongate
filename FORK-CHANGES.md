@@ -166,3 +166,16 @@ Windows Desktop 0.3.0-rc.2 排查发现：插件装上了、但 profile 没写 `
 | 文档 | `README.md` / `README.en.md` / `docs/releases/v0.9.4.md` | 安装步骤改为「重启 DSH → 下拉选『自动审批（Flash）』」；说明 bundle 预设的生效原理与两类需要兜底的情况（profile 自带 `permission` 行覆盖、DSH 改行名）；补充重复实例守卫说明 |
 
 smoke 新增：运行时 `names` 含 auto-approve 时 `configured=true` 且 `POST /setup` 返回 `already` 不写 profile；`inProfile=true`+`inRuntime=false` 时 `needsRestart=true`；删除 `names` 后回落文本判断；第二个实例 `apply` 不注册路由、审批请求只 `next()` 一次且不调用判定；bundle `cordis.patch.yml` 含 permission 覆盖行、4 个预设与 dsh-moongate 插入行。
+
+## 7. v0.9.5：0.3 宿主准入改走注入上下文，修复面板「未授权的请求来源」（2026-12-18）
+
+用户反馈 DSH Desktop 0.3.0-rc.4 上「自动放行审批」面板打不开，显示 `加载规则失败：{"ok":false,"error":"未授权的请求来源"}`。实测（插桩 + HMR 重载）拿到 guard 内部异常：`Error: cannot get property "connection.authentication" without inject`（栈顶在 `Proxy.admit` → `dsh-client-connection/lib/index.js`）。原因是 cordis 的 traceable 代理把服务方法内部对 `this.authentication` 的读取记到调用方上下文上，要求调用方注入 `connection.authentication`，而插件主 `ctx` 没有、也不能静态加（0.2 没有该服务）。v0.9.5 修正如下：
+
+| 改动 | 位置 | 说明 |
+| --- | --- | --- |
+| 动态注入调用上下文 | `apply()` / `admissionContext` | `ctx.inject(['connection', 'connection.authentication'], (admitCtx) => { admissionContext = admitCtx; return () => {...} })`；`connection.admit()` 改为 `admissionContext.get('connection').admit(...)`。dispose 时清空引用；0.2 上回调不触发，不影响启动 |
+| 失败回落不 500 | `connectionAdmission` | 注入未就绪/拿不到 `connection` 时返回 `{applied:false}` 走本地 loopback 围栏（0.3 webserver 自身对该路由是 `required` 鉴权）；`rejection`/`peer`/`{}`/抛错 各分支语义不变 |
+| 测试复刻代理语义 | `scripts/smoke.mjs` | `ctx.get('connection')` 返回的直连对象上 `admit()` 会抛 `cannot get property "connection.authentication" without inject`，只有 `ctx.inject` 派生的子上下文拿到真实 mock；新增断言检查 `apply()` 注入了 `connection` + `connection.authentication`。旧实现会让所有 0.3 admit 契约用例变 500 |
+| 文档 | `docs/releases/v0.9.5.md` / `README.md` / `README.en.md` | 根因、修复与升级说明；安全边界补一句 0.9.5 的注入调用说明 |
+
+smoke 新增/变更：`ctx.inject` mock + `injectedAdmissionContext` 断言；原有 0.3 admit（peer/401/403/throw/{}）与 0.2 requestRejection 用例在"直连会抛 without inject"的 mock 下继续通过。
