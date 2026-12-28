@@ -2032,7 +2032,8 @@ window.__ModuleLoader__.load({
     }
 
     const plugin = {
-      inject: ['timer'],
+      // 客户端未使用宿主 timer 服务；DSH 0.4 将其更名为 std:timer，继续声明会让插件挂起。
+      inject: [],
       async apply(ctx) {
         const slots = ctx.get('slots')
         if (slots === undefined) return
