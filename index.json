@@ -1,0 +1,64 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Suiyideali DSH Plugins",
+    "zh": "Suiyideali DSH 插件"
+  },
+  "description": {
+    "en": "Self-hosted plugin index for dsh-moongate and dsh-selection-toolbar.",
+    "zh": "自托管的 DSH 插件索引：dsh-moongate 与 dsh-selection-toolbar。"
+  },
+  "plugins": [
+    {
+      "name": "dsh-moongate",
+      "title": {
+        "en": "Moongate Auto Approve",
+        "zh": "Moongate 自动审批门控"
+      },
+      "description": "DeepSeek Harness 自动审批门控：Flash 判定、确定性规则、信任目录与人工兜底。",
+      "author": "suiyideali",
+      "homepage": "https://github.com/suiyideali/dsh-moongate#readme",
+      "repository": {
+        "url": "https://github.com/suiyideali/dsh-moongate"
+      },
+      "versions": [
+        {
+          "version": "0.9.6",
+          "publishTimestamp": 1798477321,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/suiyideali/dsh-moongate",
+            "commit": "e2635b428c1eb0729f74a77483949d9438cedab0"
+          },
+          "engines": {
+            "dsh": ">=0.2.0"
+          }
+        }
+      ]
+    },
+    {
+      "name": "dsh-selection-toolbar",
+      "title": {
+        "en": "Selection Toolbar",
+        "zh": "划词工具栏"
+      },
+      "description": "Select text in a conversation to get a floating toolbar: copy, quote-reply, ask/explain/translate/summarize, and a /btw side-question console that never enters the conversation.",
+      "author": "suiyideali",
+      "homepage": "https://github.com/suiyideali/dsh-selection-toolbar#readme",
+      "repository": {
+        "url": "https://github.com/suiyideali/dsh-selection-toolbar"
+      },
+      "versions": [
+        {
+          "version": "1.3.2",
+          "publishTimestamp": 1798477001,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/suiyideali/dsh-selection-toolbar",
+            "commit": "0561f2bf9c8c23175d316eeedb3504cf8b988179"
+          }
+        }
+      ]
+    }
+  ]
+}
