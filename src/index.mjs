@@ -1832,7 +1832,9 @@ function instanceRegistry() {
 
 export default {
   name: NAME,
-  inject: ['llm', 'approval', 'permissionPresets', 'agentDefaultModel', 'timer', 'webServer'],
+  // DSH 0.4 把 timer 服务更名为 std:timer；超时改用原生 setTimeout，不再依赖
+  // 宿主计时器服务的命名，这样 0.3 / 0.4 都能正常激活。
+  inject: ['llm', 'approval', 'permissionPresets', 'agentDefaultModel', 'webServer'],
   apply(ctx) {
     const llm = ctx.llm
     const permissionPresets = ctx.permissionPresets
@@ -2499,9 +2501,12 @@ export default {
       const runOnce = async () => {
         attempts += 1
         const controller = new AbortController()
-        const timer = ctx.timeout(timeoutMs).then(() => {
-          controller.abort(`dsh-approval-gate: ${label} 超时`)
-          return 'timeout'
+        let timerHandle = null
+        const timer = new Promise((resolve) => {
+          timerHandle = setTimeout(() => {
+            controller.abort(`dsh-approval-gate: ${label} 超时`)
+            resolve('timeout')
+          }, timeoutMs)
         })
         try {
           const call = runFn(controller.signal)
@@ -2511,6 +2516,7 @@ export default {
           if (result.judgeError) throw result.judgeError
           return result
         } finally {
+          clearTimeout(timerHandle)
           controller.abort(`dsh-approval-gate: ${label} 结束`)
         }
       }

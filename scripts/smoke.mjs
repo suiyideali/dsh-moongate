@@ -32,9 +32,10 @@ const plugin = mod.default
 assert.equal(plugin.name, 'dsh-moongate', 'plugin name')
 assert.equal(typeof plugin.apply, 'function', 'plugin apply function')
 assert.ok(Array.isArray(plugin.inject), 'plugin inject list')
-for (const service of ['llm', 'approval', 'permissionPresets', 'agentDefaultModel', 'timer', 'webServer']) {
+for (const service of ['llm', 'approval', 'permissionPresets', 'agentDefaultModel', 'webServer']) {
   assert.ok(plugin.inject.includes(service), `inject includes ${service}`)
 }
+assert.ok(!plugin.inject.includes('timer'), 'host no longer depends on the renamed DSH timer service')
 
 const client = readFileSync(new URL('../client.js', import.meta.url), 'utf8')
 assert.ok(client.includes("id: 'dsh-moongate'"), 'client module id matches package name')
@@ -44,6 +45,7 @@ for (const marker of ['记住这次操作', '取消记住', '⑤ 规则库', '�
 }
 assert.ok(client.includes("className: 'ag-set', onClick: toggleSettingCard"), 'settings root wires collapse handler')
 assert.ok(!client.includes("slots.inject('settings.section'"), 'settings section entry removed')
+assert.ok(!client.includes("inject: ['timer']"), 'client no longer depends on the renamed DSH timer service')
 
 // Shadow 模式行为：开启时只记录候选并转人工，不写规则命中；关闭时恢复正常自动放行。
 const dataDir = join(process.env.DSH_HOME, 'auto-approve')
@@ -61,6 +63,7 @@ writeFileSync(allowlistPath, JSON.stringify({
 let flashReply = 'SAFE'
 let flashQueue = []
 let lastPrompt = ''
+let flashHang = false
 const handlers = new Map()
 const routes = new Map()
 // 准入模拟：0.3 用 connection.admit()，0.2 用 connection.requestRejection()；
@@ -76,6 +79,7 @@ const ctx = {
   llm: {
     stream: async function* (req) {
       lastPrompt = String(req && req.messages && req.messages[0] && req.messages[0].content && req.messages[0].content[0] && req.messages[0].content[0].text || '')
+      if (flashHang) { await new Promise(() => {}); return }
       const text = flashQueue.length ? flashQueue.shift() : flashReply
       yield { type: 'text-delta', text }
       yield { type: 'finish', reason: { kind: 'stop' } }
@@ -103,7 +107,6 @@ const ctx = {
   },
   on: (name, fn) => { handlers.set(name, fn); return () => {} },
   effect: (fn) => { const dispose = fn(); return () => { if (typeof dispose === 'function') dispose() } },
-  timeout: () => new Promise(() => {}),
   webServer: { register: (spec) => { routes.set(spec.path, spec.handler); return () => {} } },
 }
 plugin.apply(ctx)
@@ -978,7 +981,6 @@ const ctx2 = {
   inject: () => { dupInjectCalls++; return () => {} },
   on: (name, fn) => { handlers2.set(name, fn); return () => {} },
   effect: (fn) => { const dispose = fn(); return () => { if (typeof dispose === 'function') dispose() } },
-  timeout: () => new Promise(() => {}),
   webServer: { register: (spec) => { routes2.set(spec.path, spec.handler); return () => {} } },
 }
 plugin.apply(ctx2)
@@ -1007,5 +1009,17 @@ for (const key of ['read-only:', 'workspace-write:', 'danger-full-access:', 'aut
 }
 assert.ok(bundlePatch.includes('name: 自动审批（Flash）'), 'bundle patch names the auto-approve preset')
 assert.ok(/^- insert:\n    - id: dsh-moongate\n      name: 'dsh-moongate'$/m.test(bundlePatch.trim()), 'bundle patch still inserts the plugin row')
+
+// L. DSH 0.4 兼容：不再依赖宿主 timer 服务，Flash 超时仍由原生 setTimeout 触发并重试一次后回落人工
+flashHang = true
+writeFileSync(allowlistPath, JSON.stringify({ version: 3, shadow: false, allowRules: [], judgeTimeoutMs: 40 }), 'utf8')
+let timeoutNextCalls = 0
+const timeoutStart = Date.now()
+const timeoutOut = await approval(requestFor('flash-timeout-test'), async () => { timeoutNextCalls += 1; return 'allowed-once' })
+const timeoutElapsed = Date.now() - timeoutStart
+assert.equal(timeoutOut, 'allowed-once', 'flash timeout falls back to manual approval')
+assert.equal(timeoutNextCalls, 1, 'flash timeout asks the human')
+assert.ok(timeoutElapsed >= 70 && timeoutElapsed < 2000, `native timeout fires and retries once (${timeoutElapsed}ms)`)
+flashHang = false
 
 console.log('smoke: ok')
