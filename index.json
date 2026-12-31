@@ -23,6 +23,18 @@
       },
       "versions": [
         {
+          "version": "0.9.7",
+          "publishTimestamp": 1798697072,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/suiyideali/dsh-moongate",
+            "commit": "049d497f30107cfaf8983e600de1c6f7030f2986"
+          },
+          "engines": {
+            "dsh": ">=0.3.0-0 <0.5.0-0"
+          }
+        },
+        {
           "version": "0.9.6",
           "publishTimestamp": 1798477321,
           "source": {
