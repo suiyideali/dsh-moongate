@@ -10,7 +10,7 @@
 >
 > 0.9.3 修复了 0.9.2 在 DSH 0.3 上面板接口全线 503、配置写坏后静默重置、快照复制会话外文件等一批问题；详见 [v0.9.3 release notes](docs/releases/v0.9.3.md)。
 >
-> 0.9.7 修复了 DSH 0.4.1 上「审批」tab 与自动放行提示条消失的客户端注册问题，并把 `engines.dsh` 收紧为 `>=0.3.0 <0.5.0`；详见 [v0.9.7 release notes](docs/releases/v0.9.7.md)。
+> 0.9.7 修复了 DSH 0.4.1 上「审批」tab 与自动放行提示条消失的客户端注册问题，并把 `engines.dsh` 收紧为 `>=0.3.0-0 <0.5.0-0`；详见 [v0.9.7 release notes](docs/releases/v0.9.7.md)。
 
 ## 目录
 

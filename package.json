@@ -47,6 +47,6 @@
     "url": "https://github.com/suiyideali/dsh-moongate/issues"
   },
   "engines": {
-    "dsh": ">=0.3.0 <0.5.0"
+    "dsh": ">=0.3.0-0 <0.5.0-0"
   }
 }

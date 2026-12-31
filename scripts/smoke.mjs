@@ -799,6 +799,9 @@ assert.ok(patch.includes('--- a/client.js'), 'patch targets client bundle')
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 assert.equal(pkg.name, 'dsh-moongate', 'package name')
 assert.equal(pkg.license, 'MIT', 'license stays MIT')
+// DSH 用 semver.satisfies(..., { includePrerelease: true }) 判定 engines.dsh：
+// 下界必须带 -0 才能接受 0.3.0-rc.*；上界必须带 -0 才能拒绝 0.5.0-alpha.* / rc.*。
+assert.equal(pkg.engines && pkg.engines.dsh, '>=0.3.0-0 <0.5.0-0', 'engines.dsh accepts DSH 0.3 prereleases and 0.4, rejects 0.5 prereleases')
 
 // ---- 回归：拒绝升级（ESCALATE）——生产零触发但代码可达 ----
 // 目的：锁定语义，避免以后被误删或静默失效。
