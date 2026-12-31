@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
+import { runInNewContext } from 'node:vm'
 
 process.env.DSH_HOME = mkdtempSync(join(tmpdir(), 'dsh-approval-gate-test-'))
 // 权限预设写入的是“当前 profile”的补丁层，不能再写死 profiles/web。
@@ -46,6 +47,56 @@ for (const marker of ['记住这次操作', '取消记住', '⑤ 规则库', '�
 assert.ok(client.includes("className: 'ag-set', onClick: toggleSettingCard"), 'settings root wires collapse handler')
 assert.ok(!client.includes("slots.inject('settings.section'"), 'settings section entry removed')
 assert.ok(!client.includes("inject: ['timer']"), 'client no longer depends on the renamed DSH timer service')
+
+// 客户端注册回归（v0.9.7）：DSH 0.4 的 slots 服务由 dsh-client-ui-renderer 延迟提供。
+// 插件必须声明 inject ['slots']，并在注入就绪后用 ctx.slots 注册；0.9.6 用空 inject +
+// ctx.get('slots')，服务未就绪时静默跳过，导致「审批」tab 和提示条消失。
+let clientEntry = null
+{
+  const fakeReact = new Proxy({ createElement: () => null, Fragment: 'fragment' }, { get: (t, k) => (k in t ? t[k] : () => null) })
+  const fakeEl = () => ({ setAttribute() {}, style: {}, appendChild() {}, removeChild() {}, addEventListener() {}, removeEventListener() {}, querySelectorAll: () => [], querySelector: () => null, parentNode: null })
+  const clientSandbox = {
+    window: { __ModuleLoader__: { load(entry) { clientEntry = entry } }, addEventListener() {}, removeEventListener() {}, matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) },
+    document: { createElement: fakeEl, createElementNS: fakeEl, head: { appendChild() {}, removeChild() {} }, body: { appendChild() {}, removeChild() {} }, documentElement: { style: {} }, getElementById: () => null, querySelectorAll: () => [], querySelector: () => null, addEventListener() {}, removeEventListener() {} },
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    navigator: { language: 'zh-CN', platform: 'MacIntel', userAgent: 'node' },
+    console, setTimeout, clearTimeout, setInterval, clearInterval,
+    requestAnimationFrame: (fn) => setTimeout(fn, 0), cancelAnimationFrame: clearTimeout,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    location: { href: 'http://localhost/', origin: 'http://localhost' },
+    history: { replaceState() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+  }
+  runInNewContext(client, clientSandbox, { filename: 'client.js' })
+  assert.equal(clientEntry && clientEntry.id, 'dsh-moongate', 'client registers a module entry')
+  const clientExports = clientEntry.factory((name) => {
+    if (name === 'react') return fakeReact
+    throw new Error('unexpected client require: ' + name)
+  })
+  const clientPlugin = clientExports.default
+  assert.ok(clientPlugin && typeof clientPlugin.apply === 'function', 'client exports plugin apply')
+  assert.deepEqual([...clientExports.inject], ['slots'], 'client module inject declares slots')
+  assert.deepEqual([...clientPlugin.inject], ['slots'], 'client plugin inject declares slots')
+  const registered = []
+  const slots = {
+    inject(name, callback) {
+      assert.ok(['conversation.input.dock', 'conversation.view'].includes(name), `client injects known slot ${name}`)
+      callback()
+    },
+    register(options) {
+      registered.push(options && options.id)
+      return function () {}
+    },
+  }
+  // 模拟 DSH 0.4 注入就绪后的上下文：ctx.slots 可用，而旧的 ctx.get('slots') 仍是 undefined。
+  const clientCtx = {
+    slots,
+    get() { return undefined },
+    effect(fn) { const dispose = fn(); if (typeof dispose === 'function') dispose() },
+  }
+  await clientPlugin.apply(clientCtx)
+  assert.deepEqual(registered, ['dsh-approval-gate.notice', 'dsh-approval-gate.history'], 'client registers notice and history slots once slots is injected')
+}
 
 // Shadow 模式行为：开启时只记录候选并转人工，不写规则命中；关闭时恢复正常自动放行。
 const dataDir = join(process.env.DSH_HOME, 'auto-approve')
@@ -748,6 +799,9 @@ assert.ok(patch.includes('--- a/client.js'), 'patch targets client bundle')
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 assert.equal(pkg.name, 'dsh-moongate', 'package name')
 assert.equal(pkg.license, 'MIT', 'license stays MIT')
+// DSH 用 semver.satisfies(..., { includePrerelease: true }) 判定 engines.dsh：
+// 下界必须带 -0 才能接受 0.3.0-rc.*；上界必须带 -0 才能拒绝 0.5.0-alpha.* / rc.*。
+assert.equal(pkg.engines && pkg.engines.dsh, '>=0.3.0-0 <0.5.0-0', 'engines.dsh accepts DSH 0.3 prereleases and 0.4, rejects 0.5 prereleases')
 
 // ---- 回归：拒绝升级（ESCALATE）——生产零触发但代码可达 ----
 // 目的：锁定语义，避免以后被误删或静默失效。

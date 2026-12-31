@@ -2032,10 +2032,14 @@ window.__ModuleLoader__.load({
     }
 
     const plugin = {
-      // 客户端未使用宿主 timer 服务；DSH 0.4 将其更名为 std:timer，继续声明会让插件挂起。
-      inject: [],
+      // 必须声明 slots：对应的 socket / 视图注册由 slots 服务承载。DSH 0.4 的 slots 服务
+      // 由 dsh-client-ui-renderer 异步提供，不声明注入时 apply 可能先于服务就绪执行，
+      // ctx.get('slots') 返回 undefined，界面就会静默不注册（0.9.6 的回归）。
+      // 客户端未使用宿主 timer 服务，不要重新声明 timer / std:timer。
+      inject: ['slots'],
       async apply(ctx) {
-        const slots = ctx.get('slots')
+        // 注入就绪后 Cordis 会把 slots 服务挂到 ctx.slots 上；旧版 Cordis 用 ctx.get()。
+        const slots = ctx.slots || ctx.get('slots')
         if (slots === undefined) return
 
         let styleEl = null
