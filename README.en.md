@@ -9,6 +9,8 @@
 > Since 0.9.0 the confirmation-learning stack has been removed (session memory, cross-session promotion, graduation, self-learning, semantic reuse, two-stage judging) together with the stop-loss observation log. Everything that remains has deterministic semantics. See [v0.9.0 release notes](docs/releases/v0.9.0.md).
 >
 > 0.9.3 fixes the DSH 0.3 panel outage (all panel APIs returned 503), silent config resets after a corrupt write, snapshots copying files outside the session, and more; see [v0.9.3 release notes](docs/releases/v0.9.3.md).
+>
+> 0.9.7 fixes the missing client UI (the "Approval" tab and the auto-approve notice strip) on DSH 0.4.1 and tightens `engines.dsh` to `>=0.3.0 <0.5.0`; see [v0.9.7 release notes](docs/releases/v0.9.7.md).
 
 ## What it does
 
